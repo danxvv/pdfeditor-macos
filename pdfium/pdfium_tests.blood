@@ -1,0 +1,60 @@
+namespace pdfium
+
+test "make, save, reopen, read and render" {
+    provide { pdfium.sys.Pdfium, pdfium.sys.CHeap } {
+        init()
+        let d = Doc.empty()
+        let p = d.add_page(595.0, 842.0)?
+        let o = d.new_text("Hola, señor ✓", d.standard_font("Helvetica")?, 24.0)?
+        o.translate(72.0, 700.0)
+        o.set_fill([200, 0, 0, 255])?
+        p.append(o)
+        p.regenerate()?
+        p.close()
+        let file = d.save()?
+        d.close()
+        assert file.view_of()[0..5] == b"%PDF-"
+
+        let back = Doc.load(file, .None)?
+        assert back.page_count() == 1
+        let q = back.page(0)?
+        let t = q.text()?
+        dbg(t.all())
+        assert t.all().starts_with("Hola, señor")
+        assert q.object_count() == 1
+        let read = q.object(0)?
+        assert read.is_text()
+        assert read.font_size() == 24.0
+        assert read.fill() == .Some([200, 0, 0, 255])
+        assert read.font().name() == "Helvetica"
+        dbg(read.text(t))
+        let px = q.render(back, 595, 842)?
+        assert px.len() == 595 * 842 * 4
+        // The paper is opaque white.
+        assert px[0] == 255 && px[3] == 255
+        let red: u64 = 0
+        let i: u64 = 0
+        while i < px.len() {
+            if px[i] > 150 && px[i + 1] < 80 { red += 1 }
+            i += 4
+        }
+        assert red > 50
+        t.close()
+        q.close()
+        back.close()
+    }
+}
+
+test "damaged files and missing objects fail" {
+    provide { pdfium.sys.Pdfium, pdfium.sys.CHeap } {
+        init()
+        let why = try { let _ = Doc.load(b"not a pdf", .None)?; "opened" } catch { e => "$e" }
+        assert why == "LoadError.Format"
+        let d = Doc.empty()
+        let p = d.add_page(100.0, 100.0)?
+        let gone = try { let _ = p.object(99)?; "found" } catch { Error { message } => message }
+        assert gone == "PDFium could not find object 99 on the page"
+        p.close()
+        d.close()
+    }
+}

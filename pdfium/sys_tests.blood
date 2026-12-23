@@ -1,0 +1,11 @@
+namespace pdfium.sys
+
+test "pdfium links and makes an empty document" {
+    provide { pdfium.sys.Pdfium } {
+        Pdfium.init()
+        let doc = Pdfium.new_document()
+        assert doc != 0
+        assert Pdfium.page_count(doc) == 0
+        Pdfium.close_document(doc)
+    }
+}

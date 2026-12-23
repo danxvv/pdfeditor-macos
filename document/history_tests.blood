@@ -1,0 +1,31 @@
+namespace document
+
+test "undo, redo and the saved state" {
+    let h: History<str> = History.new()
+    assert !h.is_dirty()
+    h.push("a")
+    h.push("b")
+    assert h.is_dirty()
+    h.mark_saved()
+    assert !h.is_dirty()
+
+    assert h.undo()
+    assert h.is_dirty()
+    assert h.peek_redo() == .Some("b")
+    assert h.redo()
+    // Back at the saved entry.
+    assert !h.is_dirty()
+
+    // A new edit after an undo drops the redo stack and is a new, unsaved state.
+    assert h.undo()
+    h.push("c")
+    assert !h.can_redo()
+    assert h.is_dirty()
+    assert std.text.join(h.applied(), ",") == "a,c"
+    assert h.len() == 2
+
+    // Undoing everything returns to the unmodified file, which was not the saved state.
+    assert h.undo() && h.undo()
+    assert !h.can_undo() && !h.undo()
+    assert h.is_dirty()
+}

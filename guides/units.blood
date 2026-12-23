@@ -1,0 +1,76 @@
+/// Rulers, guides and snapping.
+///
+/// Everything here works in *display points*: PDF points measured from the top-left corner
+/// of the page as it is displayed (rotation applied), x to the right and y downward. At
+/// 100 % zoom one display point is one UI point. Guides are visual aids only; they are
+/// never written into the PDF.
+///
+/// - `units.blood`: measurement units and formatting.
+/// - `snap.blood`: snap targets and the math that picks one.
+/// - `ruler.blood`: ruler tick spacing.
+namespace guides
+
+@derive(Copy, Eq, Show)
+pub enum Unit {
+    Points
+    Millimeters
+    Centimeters
+    Inches
+}
+
+pub const UNITS: [Unit; 4] = [.Points, .Millimeters, .Centimeters, .Inches]
+
+pub fn Unit.points_per_unit(u: Unit) -> f32 {
+    match u {
+        .Points => 1.0
+        .Millimeters => 72.0 / 25.4
+        .Centimeters => 72.0 / 2.54
+        .Inches => 72.0
+    }
+}
+
+pub fn Unit.suffix(u: Unit) -> str {
+    match u {
+        .Points => "pt"
+        .Millimeters => "mm"
+        .Centimeters => "cm"
+        .Inches => "in"
+    }
+}
+
+pub fn Unit.label(u: Unit) -> str {
+    match u {
+        .Points => "Points (pt)"
+        .Millimeters => "Millimeters (mm)"
+        .Centimeters => "Centimeters (cm)"
+        .Inches => "Inches (in)"
+    }
+}
+
+pub fn Unit.decimals(u: Unit) -> u64 {
+    match u {
+        .Points => 1
+        .Millimeters => 1
+        .Centimeters => 2
+        .Inches => 3
+    }
+}
+
+pub fn Unit.from_points(u: Unit, points: f32) -> f32 { points / u.points_per_unit() }
+
+pub fn Unit.to_points(u: Unit, value: f32) -> f32 { value * u.points_per_unit() }
+
+/// The value in this unit, without the suffix.
+pub fn Unit.value(u: Unit, points: f32) -> str { fixed(u.from_points(points).to_f64(), u.decimals()) }
+
+pub fn Unit.format(u: Unit, points: f32) -> str { "${u.value(points)} ${u.suffix()}" }
+
+/// `x` with `decimals` digits after the point, never "-0.0".
+pub fn fixed(x: f64, decimals: u64) -> str {
+    let s = std.text.fmt_f64_fixed(x, decimals)
+    if !s.starts_with("-") { return s }
+    for c in s.chars() {
+        if c != 45 && c != 46 && c != 48 { return s }
+    }
+    s[1..s.len()].clone()
+}

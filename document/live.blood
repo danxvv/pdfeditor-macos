@@ -1,0 +1,32 @@
+namespace document
+
+/// The loaded PDFium document, plus the fonts loaded into it. Fonts are only valid for the
+/// document they were loaded into, so replacing the document (undo reloads the file) drops
+/// them too.
+pub struct Live {
+    doc: pdfium.Doc
+    fonts: Map<fonts.Spec, pdfium.Font>
+}
+
+pub fn Live.load(bytes: [u8], password: Option<str>) -> Live needs { pdfium.Lib } fails { pdfium.LoadError } {
+    Live { doc: pdfium.Doc.load(bytes, password)?, fonts: Map.new() }
+}
+
+/// The font for `spec`, loaded into the document the first time.
+pub fn Live.font(mut live: Live, spec: fonts.Spec) -> pdfium.Font needs { pdfium.Lib, std.sys.Fs } fails { pdfium.Error } {
+    if live.fonts.lookup(spec) is .Some(known) { return known }
+    let font = load_font(live.doc, spec)?
+    live.fonts.insert(spec, font)
+    font
+}
+
+priv fn load_font(doc: pdfium.Doc, spec: fonts.Spec) -> pdfium.Font needs { pdfium.Lib, std.sys.Fs } fails { pdfium.Error } {
+    if spec.standard_name() is .Some(name) { return doc.standard_font(name)? }
+    let .Some(path) = spec.file_path() else {
+        fail pdfium.Error { message: "${spec.family.label()} is not installed" }
+    }
+    let ttf = std.sys.Fs.read(path) catch {
+        e => { fail pdfium.Error { message: "Could not read $path: $e" } }
+    }
+    doc.embed_font(ttf)?
+}

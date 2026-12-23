@@ -1,0 +1,78 @@
+namespace app
+
+pub const ZOOM_STEPS: [f32; 9] = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0]
+priv const MIN_ZOOM: f32 = 0.1
+priv const MAX_ZOOM: f32 = 8.0
+/// Automatic zoom fits the page width, but doesn't magnify beyond this.
+priv const AUTO_MAX_ZOOM: f32 = 1.25
+/// Room left for the vertical scroll bar when fitting the page width.
+priv const SCROLLBAR_ALLOWANCE: f32 = 16.0
+/// Space around the page.
+pub const PAGE_MARGIN: f32 = 24.0
+
+@derive(Copy, Eq, Show)
+pub enum ZoomMode { Auto, FitWidth, FitPage, Custom }
+
+@derive(Copy)
+pub struct Zoom {
+    /// The zoom in `Custom` mode.
+    pub value: f32 = 1.0
+    pub mode: ZoomMode = .Auto
+    /// The zoom is changing continuously (wheel, pinch): stretch the page's bitmap, and draw
+    /// it again once the zoom settles.
+    pub settling: bool = false
+}
+
+/// A custom zoom from continuous input.
+pub fn Zoom.set(mut z: Zoom, value: f32) {
+    z.value = std.num.clamp(value, MIN_ZOOM, MAX_ZOOM)
+    z.mode = .Custom
+    z.settling = true
+}
+
+/// A custom zoom from a button, menu or shortcut: the page is drawn again right away.
+pub fn Zoom.jump(mut z: Zoom, value: f32) {
+    z.set(value)
+    z.settling = false
+}
+
+/// The zoom for showing a page of size `page` in an area of size `room`.
+pub fn Zoom.effective(z: Zoom, room: geom.Point, page: geom.Point) -> f32 {
+    let fit_width = (room.x - 2.0 * PAGE_MARGIN - SCROLLBAR_ALLOWANCE) / std.f32.max(page.x, 1.0)
+    let fit_page = std.f32.min(fit_width, (room.y - 2.0 * PAGE_MARGIN) / std.f32.max(page.y, 1.0))
+    let value = match z.mode {
+        .Custom => z.value
+        .FitWidth => fit_width
+        .FitPage => fit_page
+        .Auto => std.f32.min(fit_width, AUTO_MAX_ZOOM)
+    }
+    std.num.clamp(value, MIN_ZOOM, MAX_ZOOM)
+}
+
+pub fn percent(zoom: f32) -> str { "${guides.fixed(zoom.to_f64() * 100.0, 0)}%" }
+
+/// Text for the zoom button; `shown` is the zoom on screen.
+pub fn Zoom.label(z: Zoom, shown: f32) -> str {
+    match z.mode {
+        .Auto => "Auto (${percent(shown)})"
+        .FitWidth => "Fit width"
+        .FitPage => "Fit page"
+        .Custom => percent(shown)
+    }
+}
+
+/// The next zoom step above `current`.
+pub fn step_in(current: f32) -> f32 {
+    for i in 0..9 {
+        if ZOOM_STEPS[i] > current + 0.01 { return ZOOM_STEPS[i] }
+    }
+    MAX_ZOOM
+}
+
+/// The next zoom step below `current`.
+pub fn step_out(current: f32) -> f32 {
+    for i in 0..9 {
+        if ZOOM_STEPS[8 - i] < current - 0.01 { return ZOOM_STEPS[8 - i] }
+    }
+    MIN_ZOOM
+}

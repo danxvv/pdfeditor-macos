@@ -1,0 +1,25 @@
+/// A native macOS PDF text editor. `pdf_editor [file.pdf]` opens a file right away.
+namespace app
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, std.sys.Host, pdfium.sys.Pdfium, pdfium.sys.CHeap, mac.Shim } {
+        pdfium.init()
+        let r: ui.app.Runner<Win, Msg> = ui.app.Runner.open()
+        defer r.close()
+        let s = State { fonts: fonts.Installed.scan() }
+        let native: Option<i32> = .None
+        let started = false
+        while turn(mut r, mut s, native) {
+            if !started && s.window.w > 0.0 {
+                started = true
+                native = mac.watch()
+                let args = std.os.args()
+                if !args.is_empty() { send_msg(mut r, mut s, .File(.OpenPath(args[0].clone()))) }
+            }
+            if started { read_native_events(mut r, mut s) }
+            run_tasks(mut r, mut s)
+        }
+        s.close_document()
+        0
+    }
+}

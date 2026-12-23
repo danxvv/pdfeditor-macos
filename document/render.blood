@@ -1,0 +1,36 @@
+namespace document
+
+pub struct RenderedPage {
+    pub width: u64
+    pub height: u64
+    pub rgba: Vec<u8>
+    /// Page points -> bitmap pixels.
+    pub to_pixels: geom.Affine
+}
+
+/// Draw `page` at `scale` pixels per point, but at most `max_side` pixels large.
+pub fn rasterize(doc: pdfium.Doc, page: pdfium.Page, scale: f32, max_side: u64) -> RenderedPage needs { pdfium.Lib } fails { pdfium.Error } {
+    let (w, h) = page.size()
+    let longest = std.f32.max(std.f32.max(w, h), 1.0)
+    let used = std.f32.max(std.f32.min(scale, max_side.to_f32() / longest), 0.01)
+    let width = std.f32.max((w * used).round(), 1.0).to_u64()
+    let height = std.f32.max((h * used).round(), 1.0).to_u64()
+    let rgba = page.render(doc, width, height)?
+
+    // Ask PDFium where three points land: that covers page rotation and crop boxes. They are
+    // far apart because the answers are whole pixels.
+    let far = 1000.0
+    let (x0, y0) = page.to_pixels(width, height, 0.0, 0.0)?
+    let (x1, y1) = page.to_pixels(width, height, far, 0.0)?
+    let (x2, y2) = page.to_pixels(width, height, 0.0, far)?
+    let d: f32 = 1000.0
+    let to_pixels = geom.Affine {
+        a: (x1 - x0) / d
+        b: (y1 - y0) / d
+        c: (x2 - x0) / d
+        d: (y2 - y0) / d
+        e: x0
+        f: y0
+    }
+    RenderedPage { width, height, rgba, to_pixels }
+}

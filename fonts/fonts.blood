@@ -1,0 +1,335 @@
+/// Font selection.
+///
+/// PDFs usually embed *subsets* of their fonts: only the glyphs actually used in the
+/// document are stored. Typing a character that is not in the subset would render as a
+/// blank or a wrong glyph, so before reusing an original font we check that every typed
+/// character was seen somewhere in the document with that same font. When it was not, we
+/// substitute the closest standard PDF font (or an embedded macOS font for characters
+/// outside the WinAnsi range).
+///
+/// `Choice` is the policy the editor applies: it turns what the user picked into a
+/// `Decision` (the font to use, and a note when that isn't what they'd expect).
+namespace fonts
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Family {
+    /// Keep the font of the existing text object.
+    Original
+    // The standard 14 PDF fonts: tiny output, WinAnsi characters only.
+    Helvetica
+    Times
+    Courier
+    // TrueType fonts that come with macOS: embedded in the PDF, full Unicode support.
+    Arial
+    TimesNewRoman
+    CourierNew
+    Verdana
+    Georgia
+    Tahoma
+}
+
+/// Families a user can pick explicitly, in menu order.
+pub const PICKABLE: [Family; 9] = [
+    .Helvetica, .Times, .Courier, .Arial, .TimesNewRoman, .CourierNew, .Verdana, .Georgia, .Tahoma,
+]
+
+pub fn Family.label(f: Family) -> str {
+    match f {
+        .Original => "Original font"
+        .Helvetica => "Helvetica"
+        .Times => "Times"
+        .Courier => "Courier"
+        .Arial => "Arial (embedded)"
+        .TimesNewRoman => "Times New Roman (embedded)"
+        .CourierNew => "Courier New (embedded)"
+        .Verdana => "Verdana (embedded)"
+        .Georgia => "Georgia (embedded)"
+        .Tahoma => "Tahoma (embedded)"
+    }
+}
+
+pub fn Family.is_standard(f: Family) -> bool { f == .Helvetica || f == .Times || f == .Courier }
+
+/// The name font files start with ("Arial Bold.ttf"). `None` when nothing is embedded.
+priv fn Family.file_name(f: Family) -> Option<str> {
+    match f {
+        .Arial => .Some("Arial")
+        .TimesNewRoman => .Some("Times New Roman")
+        .CourierNew => .Some("Courier New")
+        .Verdana => .Some("Verdana")
+        .Georgia => .Some("Georgia")
+        .Tahoma => .Some("Tahoma")
+        _ => .None
+    }
+}
+
+/// The embedded Unicode-capable counterpart of a standard font.
+pub fn Family.unicode_equivalent(f: Family) -> Family {
+    match f {
+        .Helvetica => .Arial
+        .Times => .TimesNewRoman
+        .Courier => .CourierNew
+        _ => f
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct Spec {
+    pub family: Family
+    pub bold: bool = false
+    pub italic: bool = false
+}
+
+pub const ORIGINAL: Spec = Spec { family: .Original }
+
+pub fn Spec.label(s: Spec) -> str {
+    if s.family == .Original { return s.family.label() }
+    let style = if s.bold && s.italic { " Bold Italic" } else if s.bold { " Bold" } else if s.italic { " Italic" } else { "" }
+    "${s.family.label()}$style"
+}
+
+/// The PDF name of a standard font. `Original` means "no particular font" here.
+pub fn Spec.standard_name(s: Spec) -> Option<str> {
+    match s.family {
+        .Times => .Some(if s.bold && s.italic { "Times-BoldItalic" } else if s.bold { "Times-Bold" } else if s.italic { "Times-Italic" } else { "Times-Roman" })
+        .Courier => .Some("Courier${slanted_style(s)}")
+        .Helvetica => .Some("Helvetica${slanted_style(s)}")
+        .Original => .Some("Helvetica${slanted_style(s)}")
+        _ => .None
+    }
+}
+
+priv fn slanted_style(s: Spec) -> str {
+    if s.bold && s.italic { "-BoldOblique" } else if s.bold { "-Bold" } else if s.italic { "-Oblique" } else { "" }
+}
+
+// ------------------------------------------------------------- installed fonts
+
+priv const FOLDERS: [str; 2] = ["/System/Library/Fonts/Supplemental", "/Library/Fonts"]
+
+/// Path of the TrueType file for this family and style, or the closest style there is.
+/// `None` for standard fonts, or when the font is not installed.
+pub fn Spec.file_path(s: Spec) -> Option<str> needs { std.sys.Fs } {
+    let .Some(name) = s.family.file_name() else { return .None }
+    let styles: Vec<str> = []
+    if s.bold && s.italic { styles.push(" Bold Italic") }
+    if s.bold { styles.push(" Bold") }
+    if s.italic && !s.bold { styles.push(" Italic") }
+    styles.push("")
+    for style in styles {
+        for i in 0..2 {
+            let path = "${FOLDERS[i]}/$name$style.ttf"
+            if std.sys.Fs.exists(path) ?? false { return .Some(path) }
+        }
+    }
+    .None
+}
+
+/// Which families can be used on this Mac. Looked up once, when the app starts.
+pub struct Installed { families: Vec<Family> }
+
+pub fn Installed.scan() -> Installed needs { std.sys.Fs } {
+    let families: Vec<Family> = []
+    for i in 0..9 {
+        let f = PICKABLE[i]
+        let regular = Spec { family: f }
+        if f.is_standard() || regular.file_path().is_some() { families.push(f) }
+    }
+    Installed { families }
+}
+
+pub fn Installed.has(i: Installed, f: Family) -> bool { f == .Original || i.families.contains(f) }
+
+// -------------------------------------------------------------- original fonts
+
+/// Properties of the font an existing text object uses.
+pub struct Original {
+    pub name: str = ""
+    pub embedded: bool = false
+    pub bold: bool = false
+    pub italic: bool = false
+    pub serif: bool = false
+    pub mono: bool = false
+}
+
+/// Font name without the 6-letter subset tag ("ABCDEF+Arial-Bold" -> "Arial-Bold").
+pub fn Original.base_name(o: Original) -> str { strip_subset_tag(o.name) }
+
+pub fn Original.is_subset(o: Original) -> bool { strip_subset_tag(o.name).len() != o.name.len() }
+
+/// Name to show in the UI.
+pub fn Original.display_name(o: Original) -> str {
+    let n = o.base_name()
+    if n.is_empty() { "(unnamed font)" } else { n }
+}
+
+/// Stands in for the `+` after a subset tag while a document is open; `document` says why.
+pub const SUBSET_MARK: u8 = '~'
+
+pub fn strip_subset_tag(name: str) -> str {
+    if name.len() <= 7 || (name.byte(6) != '+' && name.byte(6) != SUBSET_MARK) { return name.clone() }
+    let bytes = std.bytes.of_str(name)
+    if is_subset_tag(bytes.view_of()[0..6]) { name[7..name.len()].clone() } else { name.clone() }
+}
+
+/// Six capital letters?
+pub fn is_subset_tag(tag: [u8]) -> bool {
+    for b in tag {
+        if !std.text.is_ascii_upper(b) { return false }
+    }
+    tag.len() == 6
+}
+
+/// Every character seen drawn with one font.
+pub struct Glyphs { chars: Set<u32> }
+
+pub fn Glyphs.new() -> Glyphs { Glyphs { chars: Set.new() } }
+
+pub fn Glyphs.add(mut g: Glyphs, text: str) {
+    for c in text.chars() {
+        let code: u32 = c
+        let _ = g.chars.insert(code)
+    }
+}
+
+pub fn Glyphs.of(text: str) -> Glyphs {
+    let g = Glyphs.new()
+    g.add(text)
+    g
+}
+
+pub fn Glyphs.has(g: Glyphs, c: u32) -> bool { g.chars.contains(c) }
+
+/// Characters encodable with WinAnsiEncoding (what the standard 14 fonts can draw).
+pub fn is_winansi(c: u32) -> bool {
+    if (c >= 0x20 && c <= 0x7E) || (c >= 0xA0 && c <= 0xFF) { return true }
+    for other in "€‚ƒ„…†‡ˆ‰Š‹ŒŽ‘’“”•–—˜™š›œžŸ".chars() {
+        if c == other { return true }
+    }
+    false
+}
+
+priv fn is_newline(c: u32) -> bool { c == 10 || c == 13 }
+
+pub fn needs_unicode(text: str) -> bool {
+    for c in text.chars() {
+        if !is_newline(c) && !is_winansi(c) { return true }
+    }
+    false
+}
+
+/// Can the original font draw every character of `text`? `seen` holds every character
+/// observed with this font in the document.
+pub fn original_can_render(font: Original, text: str, seen: Glyphs) -> bool {
+    for c in text.chars() {
+        if is_newline(c) || seen.has(c) { continue }
+        // Fonts that aren't embedded are drawn with a system font by the viewer, which is
+        // safe for WinAnsi.
+        if font.embedded || !is_winansi(c) { return false }
+    }
+    true
+}
+
+priv fn has_any(name: str, words: Vec<str>) -> bool { words.any({ w => name.contains(w) }) }
+
+/// Best replacement for an original font that cannot draw the new text.
+pub fn substitute(font: Original, text: str, installed: Installed) -> Spec {
+    let name = std.text.ascii_lower_str(font.base_name())
+    let family: Family = if name.contains("verdana") {
+        .Verdana
+    } else if name.contains("georgia") {
+        .Georgia
+    } else if name.contains("tahoma") {
+        .Tahoma
+    } else if font.mono || has_any(name, ["courier", "mono", "consol", "code"]) {
+        .Courier
+    } else if has_any(name, ["sans", "arial", "helvet", "gothic", "calibri", "segoe"]) {
+        .Helvetica
+    } else if font.serif || has_any(name, ["times", "serif", "roman", "garamond", "cambria", "minion", "book", "palatino"]) {
+        .Times
+    } else {
+        .Helvetica
+    }
+    if !installed.has(family) { family = .Helvetica }
+    resolve(Spec { family, bold: font.bold, italic: font.italic }, text, installed)
+}
+
+/// Upgrade a standard font to its embedded counterpart when the text needs characters
+/// outside WinAnsi.
+pub fn resolve(spec: Spec, text: str, installed: Installed) -> Spec {
+    let alt = spec.family.unicode_equivalent()
+    if !spec.family.is_standard() || !needs_unicode(text) || !installed.has(alt) { return spec }
+    Spec { family: alt, bold: spec.bold, italic: spec.italic }
+}
+
+// ---------------------------------------------------------------------- policy
+
+/// What the user picked for the font of edited text.
+@derive(Copy, Eq, Show)
+pub enum Choice {
+    /// Keep the original font when it has every needed glyph, otherwise substitute.
+    Auto
+    /// Use this family. `Original` keeps the original font even if glyphs are missing.
+    Pick { family: Family }
+}
+
+pub fn Choice.label(c: Choice) -> str {
+    match c {
+        .Auto => "Auto (keep original)"
+        .Pick(f) => f.label()
+    }
+}
+
+/// Why the font of an edit may not be what the user expects.
+@derive(Copy, Eq, Show)
+pub enum Note {
+    /// The original font lacks some of the glyphs, so this font replaces it.
+    Substituted { spec: Spec }
+    /// The original font was kept although it may lack some of the glyphs.
+    MayLackGlyphs
+    /// A standard font was swapped for its embedded Unicode counterpart.
+    UnicodeFont { spec: Spec }
+}
+
+/// The font an edit will use.
+@derive(Copy, Eq, Show)
+pub struct Decision {
+    pub spec: Spec
+    pub note: Option<Note>
+}
+
+/// The font for replacing the text of an object drawn in `original`. `seen` holds every
+/// character observed with that font; `bold` and `italic` apply to an explicitly picked family.
+pub fn Choice.for_existing(c: Choice, original: Original, text: str, seen: Glyphs, bold: bool, italic: bool,
+    installed: Installed) -> Decision {
+    let can_keep = original_can_render(original, text, seen)
+    match c {
+        .Auto => {
+            if can_keep { return Decision { spec: ORIGINAL, note: .None } }
+            let spec = substitute(original, text, installed)
+            Decision { spec, note: .Some(.Substituted(spec)) }
+        }
+        .Pick(family) => {
+            if family == .Original {
+                return Decision { spec: ORIGINAL, note: if can_keep { .None } else { .Some(.MayLackGlyphs) } }
+            }
+            explicit(Spec { family, bold, italic }, text, installed)
+        }
+    }
+}
+
+/// The family new text uses. New text has no original font to keep.
+pub fn Choice.new_text_family(c: Choice) -> Family {
+    if c is .Pick(f) && f != .Original { return f }
+    .Helvetica
+}
+
+/// The font for new text.
+pub fn Choice.for_new(c: Choice, text: str, bold: bool, italic: bool, installed: Installed) -> Decision {
+    explicit(Spec { family: c.new_text_family(), bold, italic }, text, installed)
+}
+
+priv fn explicit(picked: Spec, text: str, installed: Installed) -> Decision {
+    let spec = resolve(picked, text, installed)
+    Decision { spec, note: if spec == picked { .None } else { .Some(.UnicodeFont(spec)) } }
+}

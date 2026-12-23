@@ -1,0 +1,120 @@
+namespace app
+
+// Keeping what's derived from the document up to date: the page image, its text objects and
+// text, and the thumbnails.
+
+/// Largest page image, in pixels.
+priv const MAX_IMAGE_SIDE: u64 = 8192
+priv const MAX_THUMB_SIDE: u64 = 1024
+
+/// Bring everything the page view needs up to date. When the page must be drawn again, returns
+/// the new image; the caller uploads it and stores its id in `s.image`.
+pub fn State.prepare(mut s: State) -> Option<document.RenderedPage> needs { pdfium.Lib } {
+    let .Some(f) = s.frame() else { return .None }
+    let drawn = if s.image_is_stale(f.zoom) { s.draw_page(f.zoom) } else { .None }
+    s.read_items()
+    if s.show_side && s.side_tab == .PageText { s.read_page_text() }
+    if s.scroll_to is .Some((page, index)) && page == s.page {
+        s.scroll_to = .None
+        s.reveal(f, index)
+    }
+    drawn
+}
+
+priv fn State.image_is_stale(s: State, zoom: f32) -> bool {
+    let .Some(now) = s.image else { return true }
+    if (PageKey { page: now.page, rev: now.rev }) != s.page_key() || now.density != s.window.scale { return true }
+    // While zooming, the old image is stretched; it's drawn again once the zoom settles.
+    (now.zoom - zoom).abs() > 0.001 && !s.zoom.settling
+}
+
+priv fn State.draw_page(mut s: State, zoom: f32) -> Option<document.RenderedPage> needs { pdfium.Lib } {
+    let .Some(d) = s.doc else { return .None }
+    let r = d.render(s.page, zoom * s.window.scale, MAX_IMAGE_SIDE) catch {
+        e => {
+            s.say(.Error, "Could not draw the page: ${e.message}")
+            return .None
+        }
+    }
+    s.to_display = r.to_pixels.scaled(s.sizes[s.page].x / r.width.to_f32())
+    s.from_display = s.to_display.inverse()
+    s.measure_items()
+    .Some(r)
+}
+
+/// Read the current page's text objects, if they changed.
+pub fn State.read_items(mut s: State) needs { pdfium.Lib } {
+    let key = s.page_key()
+    if s.items_key is .Some(k) && k == key { return }
+    let .Some(d) = s.doc.take() else { return }
+    let result = try { d.text_items(s.page)? }
+    s.doc = .Some(move d)
+    s.items_key = .Some(key)
+    s.items = match move result {
+        .Ok(items) => items
+        .Err(e) => {
+            s.say(.Error, "Could not read text: ${e.message}")
+            []
+        }
+    }
+    s.measure_items()
+}
+
+priv fn State.measure_items(mut s: State) {
+    s.bounds = []
+    for item in s.items { s.bounds.push(item_bounds(s.to_display, item)) }
+}
+
+priv fn State.read_page_text(mut s: State) needs { pdfium.Lib } {
+    let key = s.page_key()
+    if s.page_text_key is .Some(k) && k == key { return }
+    let .Some(d) = s.doc else { return }
+    s.page_text = d.page_text(s.page) catch { e => "<error: ${e.message}>" }
+    s.page_text = s.page_text.replace("\r\n", "\n")
+    s.page_text_key = .Some(key)
+}
+
+/// Scroll so that text object `index` is in the middle, unless it's comfortably on screen.
+priv fn State.reveal(mut s: State, f: Frame, index: u64) {
+    for i in 0..s.items.len() {
+        if s.items[i].index != index { continue }
+        let r = f.around(s.bounds[i])
+        let inner = f.content.grown(-40.0)
+        if inner.contains(geom.pt(r.left, r.top)) && inner.contains(geom.pt(r.right, r.bottom)) { return }
+        let by = r.center().sub(f.content.center())
+        s.scroll_by(by.x, by.y)
+        return
+    }
+}
+
+// ------------------------------------------------------------------ thumbnails
+
+/// The box a thumbnail fits in, relative to its row.
+pub fn State.thumb_box(s: State) -> geom.Rect { geom.rect(14.0, 6.0, s.thumbs_width - 14.0, THUMB_ROW - 28.0) }
+
+/// Pixels per page point that make a page fit its thumbnail.
+pub fn State.thumb_scale(s: State, page: u64) -> f32 {
+    let room = s.thumb_box()
+    let size = s.sizes[page]
+    std.f32.min(room.width() / size.x, room.height() / size.y) * s.window.scale
+}
+
+/// The next thumbnail on screen that must be drawn (again).
+pub fn State.stale_thumb(s: State) -> Option<u64> {
+    let .Some(d) = s.doc else { return .None }
+    if !s.show_thumbs { return .None }
+    let (first, end) = s.visible_thumbs()
+    for page in first..end {
+        let scale = s.thumb_scale(page)
+        // While the panel is being resized, the old image is stretched.
+        let fresh = s.thumbs.lookup(page) is .Some(t) && t.rev == d.page_rev(page) && (s.resizing || (t.scale - scale).abs() < 0.001)
+        if !fresh { return .Some(page) }
+    }
+    .None
+}
+
+pub fn State.draw_thumb(s: State, page: u64) -> Option<document.RenderedPage> needs { pdfium.Lib } {
+    let .Some(d) = s.doc else { return .None }
+    let r = d.render(page, s.thumb_scale(page), MAX_THUMB_SIDE) catch { pdfium.Error { .. } => { return .None } }
+    .Some(r)
+}

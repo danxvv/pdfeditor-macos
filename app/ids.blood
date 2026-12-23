@@ -1,0 +1,7 @@
+namespace app
+
+// Nodes that get the keyboard from code. The paths follow the layout in `draw.blood`.
+
+pub fn viewer_id() -> ui.Id { ui.key("window").child("main").child("body").child("view") }
+
+pub fn find_field_id() -> ui.Id { ui.key("window").child("find").child("panel").child("Find").child("query") }

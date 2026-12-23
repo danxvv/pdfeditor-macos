@@ -1,0 +1,100 @@
+// PDFium can't change one object in a page's content: it writes the content out again. These
+// are the parts of that which would damage things the user didn't touch.
+
+namespace document
+
+// -------------------------------------------------------------- font subsets
+
+/// Tell the font subsets in `file` apart, and return how many there are.
+///
+/// A subset's name starts with a tag: `ABCDEF+Arial`. PDFium drops the tag when it loads an
+/// embedded font, and when it rewrites a page it takes fonts of the same name to be one font.
+/// Where a page has two subsets of Arial, the text of one would come out in the other, with
+/// wrong characters. With another mark after the tag, PDFium keeps the whole name.
+pub fn mark_subsets(mut file: Vec<u8>) -> u64 { swap_marks(mut file, '+', fonts.SUBSET_MARK) }
+
+/// Undo `mark_subsets`, before the file is saved.
+pub fn unmark_subsets(mut file: Vec<u8>) -> u64 { swap_marks(mut file, fonts.SUBSET_MARK, '+') }
+
+/// Font names may be inside compressed object streams, where `mark_subsets` can't see them.
+pub fn hides_font_names(file: [u8]) -> bool { std.bytes.find(file, 0, file.len(), "ObjStm") < file.len() }
+
+priv fn swap_marks(mut file: Vec<u8>, from: u8, to: u8) -> u64 {
+    let key = "/BaseFont"
+    let marks: Vec<u64> = []
+    let at: u64 = 0
+    loop {
+        let found = std.bytes.find(file, at, file.len(), key)
+        if found >= file.len() { break }
+        at = found + key.len()
+        let name = at
+        while name < file.len() && is_blank(file[name]) { name += 1 }
+        // A slash, the six letters of the tag, and the mark.
+        if name + 7 < file.len() && file[name] == '/' && file[name + 7] == from && fonts.is_subset_tag(file.view_of()[name + 1..name + 7]) {
+            marks.push(name + 7)
+        }
+    }
+    for m in marks { file[m] = to }
+    marks.len()
+}
+
+priv fn is_blank(b: u8) -> bool { b == ' ' || b == '\n' || b == '\r' || b == '\t' }
+
+// ---------------------------------------------------------- what can't be kept
+
+/// Most pages to look at for one op.
+priv const MAX_TRIALS: u64 = 20
+/// How much a pixel must change, out of 255, and how many must, to call a page changed.
+priv const PIXEL_CHANGE: i32 = 64
+priv const CHANGED_PIXELS: u64 = 10
+
+/// Will `op` also change parts of a page that it isn't about?
+///
+/// PDFium has no way to write some things back: letter and word spacing, gradients, inline
+/// images, Type 3 fonts and text used for clipping. So this rewrites the pages in a copy of the
+/// file without changing anything, and compares how they look. Ask before applying the op.
+/// Pages that already have an edit were rewritten then, so there is nothing more to lose.
+pub fn EditorDoc.has_side_effects(d: EditorDoc, op: Op) -> bool needs { pdfium.Lib } fails { pdfium.Error } {
+    let edited: Vec<u64> = []
+    for past in d.history.applied() { past.add_pages(mut edited) }
+    let targets: Vec<Target> = []
+    op.add_targets(mut targets)
+    let pages: Vec<u64> = []
+    for t in targets {
+        if !edited.contains(t.page) && !pages.contains(t.page) && pages.len() < MAX_TRIALS { pages.push(t.page) }
+    }
+    if pages.is_empty() { return false }
+    let copy = d.load_base()?
+    defer copy.doc.close()
+    for page in pages {
+        if rewriting_shows(copy.doc, page, targets)? { return true }
+    }
+    false
+}
+
+priv fn rewriting_shows(doc: pdfium.Doc, page_index: u64, targets: [Target]) -> bool needs { pdfium.Lib } fails { pdfium.Error } {
+    let before = trial(doc, page_index, targets)?
+    let after = trial(doc, page_index, [])?
+    let changed: u64 = 0
+    for i in 0..std.num.min(before.len(), after.len()) / 4 {
+        let most: i32 = 0
+        for c in 0..3 {
+            most = std.num.max(most, (before[i * 4 + c].to_i32() - after[i * 4 + c].to_i32()).abs())
+        }
+        if most > PIXEL_CHANGE { changed += 1 }
+    }
+    changed >= CHANGED_PIXELS
+}
+
+/// Draw a page, then rewrite the content that holds `targets`.
+priv fn trial(doc: pdfium.Doc, page_index: u64, targets: [Target]) -> Vec<u8> needs { pdfium.Lib } fails { pdfium.Error } {
+    let page = doc.page(page_index)?
+    defer page.close()
+    let drawn = rasterize(doc, page, 1.0, 2000)?
+    for t in targets {
+        // Moving an object nowhere makes PDFium rewrite it.
+        if t.page == page_index { page.object(t.index)?.translate(0.0, 0.0) }
+    }
+    if !targets.is_empty() { page.regenerate()? }
+    drawn.rgba
+}

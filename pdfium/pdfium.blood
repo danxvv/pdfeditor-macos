@@ -1,0 +1,439 @@
+/// A thin layer over the PDFium C API: handles instead of raw pointers, `str` instead of
+/// UTF-16, and failures instead of status codes. Only `document` uses it.
+///
+/// Handles are plain values. A `Doc` stays open until `close`, and a `Page` until its own
+/// `close`; close pages before their document.
+namespace pdfium
+
+/// Everything that talks to PDFium needs these.
+pub bundle Lib = { pdfium.sys.Pdfium, pdfium.sys.CHeap }
+
+/// A PDFium call failed.
+@derive(Eq, Show)
+pub struct Error { pub message: str }
+
+@derive(Copy, Eq, Show)
+pub enum LoadError {
+    /// A password is needed, or the one given is wrong.
+    Password
+    /// Not a PDF, or damaged.
+    Format
+    /// Unsupported encryption.
+    Security
+    Other { code: u64 }
+}
+
+@derive(Copy)
+pub struct Doc {
+    raw: u64
+    /// Our copy of the file. PDFium reads from it for as long as the document is open.
+    data: u64
+    /// The form-fill environment that draws form fields, and the struct it was made from.
+    form: u64
+    form_info: u64
+}
+
+@derive(Copy)
+pub struct Page { raw: u64 }
+
+/// An object on a page (or one that isn't on any page yet).
+@derive(Copy, Eq)
+pub struct Object { raw: u64 }
+
+@derive(Copy)
+pub struct Font { raw: u64 }
+
+@derive(Copy)
+pub struct TextPage { raw: u64 }
+
+priv const OBJECT_TEXT: i32 = 1
+priv const FONT_TRUETYPE: i32 = 2
+priv const RENDER_ANNOTATIONS: i32 = 0x01
+priv const RENDER_RGBA: i32 = 0x10
+priv const SAVE_NO_INCREMENTAL: u32 = 2
+/// `FPDF_FORMFILLINFO` is a version number and 32 callbacks; this is room to spare.
+priv const FORM_INFO_BYTES: u64 = 512
+
+/// Call once, before anything else.
+pub fn init() needs { Lib } { pdfium.sys.Pdfium.init() }
+
+priv fn check(ok: bool, what: str) fails { Error } {
+    if !ok { fail Error { message: "PDFium could not $what" } }
+}
+
+// ------------------------------------------------------------------ documents
+
+/// Open a document from memory. The bytes are copied.
+pub fn Doc.load(bytes: [u8], password: Option<str>) -> Doc needs { Lib } fails { LoadError } {
+    let data = pdfium.sys.CHeap.alloc(bytes.len() + 1)
+    if data == 0 { fail .Other(0) }
+    let _ = pdfium.sys.CHeap.copy_in(data, bytes, bytes.len())
+    let raw: u64 = 0
+    provide { std.mem.Arena } {
+        // A password with a NUL in it can't be right.
+        let word = std.ffi.CStr.from_str(password ?? "") ?? c""
+        raw = pdfium.sys.Pdfium.load_document(data, bytes.len(), word)
+    }
+    if raw == 0 {
+        let code = pdfium.sys.Pdfium.last_error()
+        pdfium.sys.CHeap.free(data)
+        match code {
+            3 => fail .Format
+            4 => fail .Password
+            5 => fail .Security
+            _ => fail .Other(code)
+        }
+    }
+    let (form, form_info) = open_forms(raw)
+    Doc { raw, data, form, form_info }
+}
+
+/// A new document without pages.
+pub fn Doc.empty() -> Doc needs { Lib } {
+    Doc { raw: pdfium.sys.Pdfium.new_document(), data: 0, form: 0, form_info: 0 }
+}
+
+/// All callbacks stay NULL, which PDFium allows; forms are only drawn, never filled in.
+priv fn open_forms(doc: u64) -> (u64, u64) needs { Lib } {
+    let info = pdfium.sys.CHeap.alloc(FORM_INFO_BYTES)
+    if info == 0 { return (0, 0) }
+    let blank: Vec<u8> = Vec.with_capacity(FORM_INFO_BYTES)
+    // Interface version 2, little-endian.
+    blank.push(2)
+    while blank.len() < FORM_INFO_BYTES { blank.push(0) }
+    let _ = pdfium.sys.CHeap.copy_in(info, blank, FORM_INFO_BYTES)
+    (pdfium.sys.Pdfium.init_forms(doc, info), info)
+}
+
+pub fn Doc.close(d: Doc) needs { Lib } {
+    if d.form != 0 { pdfium.sys.Pdfium.exit_forms(d.form) }
+    pdfium.sys.Pdfium.close_document(d.raw)
+    if d.form_info != 0 { pdfium.sys.CHeap.free(d.form_info) }
+    if d.data != 0 { pdfium.sys.CHeap.free(d.data) }
+}
+
+pub fn Doc.page_count(d: Doc) -> u64 needs { Lib } {
+    std.num.max(pdfium.sys.Pdfium.page_count(d.raw), 0).to_u64()
+}
+
+/// Page size in points, as displayed (rotation applied).
+pub fn Doc.page_size(d: Doc, index: u64) -> Option<(f32, f32)> needs { Lib } {
+    let size = pdfium.sys.Size {}
+    if pdfium.sys.Pdfium.page_size(d.raw, index.to_i32(), mut size) == 0 { return .None }
+    .Some((size.w, size.h))
+}
+
+pub fn Doc.page(d: Doc, index: u64) -> Page needs { Lib } fails { Error } {
+    let raw = pdfium.sys.Pdfium.load_page(d.raw, index.to_i32())
+    check(raw != 0, "load page ${index + 1}")?
+    Page { raw }
+}
+
+pub fn Doc.add_page(d: Doc, w: f64, h: f64) -> Page needs { Lib } fails { Error } {
+    let raw = pdfium.sys.Pdfium.new_page(d.raw, pdfium.sys.Pdfium.page_count(d.raw), w, h)
+    check(raw != 0, "add a page")?
+    Page { raw }
+}
+
+/// Append `len` bytes to the file being saved. Returns 0 to stop when memory runs out.
+@c_fn("pe_write_block")
+pub fn write_block(sink: std.ffi.MutPtr<pdfium.sys.Sink>, data: u64, len: u64) -> i32 {
+    provide { std.Unsafe, pdfium.sys.CHeap } {
+        let s = sink.read()
+        if s.cap - s.len < len {
+            let cap = std.num.max(s.cap * 2, s.len + len)
+            let grown = pdfium.sys.CHeap.resize(s.data, cap)
+            if grown == 0 { return 0 }
+            s.data = grown
+            s.cap = cap
+        }
+        let _ = pdfium.sys.CHeap.copy(s.data + s.len, data, len)
+        s.len += len
+        sink.write(s)
+        1
+    }
+}
+
+/// The document as a complete PDF file.
+pub fn Doc.save(d: Doc) -> Vec<u8> needs { Lib } fails { Error } {
+    let sink = pdfium.sys.Sink {
+        version: 1
+        write_block: pdfium.sys.Pdfium.write_block_symbol().raw()
+        data: 0
+        len: 0
+        cap: 0
+    }
+    let ok = pdfium.sys.Pdfium.save_copy(d.raw, mut sink, SAVE_NO_INCREMENTAL)
+    let file = copy_bytes(sink.data, sink.len)
+    pdfium.sys.CHeap.free(sink.data)
+    check(ok != 0 && !file.is_empty(), "write the PDF")?
+    file
+}
+
+priv fn copy_bytes(from: u64, len: u64) -> Vec<u8> needs { Lib } {
+    let out = Vec.zeroed_u8(len)
+    if len > 0 {
+        let _ = pdfium.sys.CHeap.copy_out(mut out, from, len)
+    }
+    out
+}
+
+// ---------------------------------------------------------------------- pages
+
+pub fn Page.close(p: Page) needs { Lib } { pdfium.sys.Pdfium.close_page(p.raw) }
+
+/// Page size in points, as displayed (rotation applied).
+pub fn Page.size(p: Page) -> (f32, f32) needs { Lib } {
+    (pdfium.sys.Pdfium.page_width(p.raw), pdfium.sys.Pdfium.page_height(p.raw))
+}
+
+pub fn Page.object_count(p: Page) -> u64 needs { Lib } {
+    std.num.max(pdfium.sys.Pdfium.count_objects(p.raw), 0).to_u64()
+}
+
+pub fn Page.object(p: Page, index: u64) -> Object needs { Lib } fails { Error } {
+    let raw: u64 = if index < p.object_count() { pdfium.sys.Pdfium.get_object(p.raw, index.to_i32()) } else { 0 }
+    check(raw != 0, "find object $index on the page")?
+    Object { raw }
+}
+
+/// Put `o` at `index` in the drawing order. The page owns it from now on.
+pub fn Page.insert(p: Page, o: Object, index: u64) needs { Lib } fails { Error } {
+    let ok = pdfium.sys.Pdfium.insert_object(p.raw, o.raw, index) != 0
+    if !ok { pdfium.sys.Pdfium.destroy_object(o.raw) }
+    check(ok, "insert an object")?
+}
+
+/// Put `o` on top of everything else. The page owns it from now on.
+pub fn Page.append(p: Page, o: Object) needs { Lib } { pdfium.sys.Pdfium.append_object(p.raw, o.raw) }
+
+/// Remove and destroy the object at `index`.
+pub fn Page.remove(p: Page, index: u64) needs { Lib } fails { Error } {
+    let o = p.object(index)?
+    check(pdfium.sys.Pdfium.remove_object(p.raw, o.raw) != 0, "remove an object")?
+    pdfium.sys.Pdfium.destroy_object(o.raw)
+}
+
+/// Write the page's objects back into the document. Changes are lost without this.
+pub fn Page.regenerate(p: Page) needs { Lib } fails { Error } {
+    p.keep_colors()?
+    check(pdfium.sys.Pdfium.generate_content(p.raw) != 0, "update the page")?
+}
+
+/// PDFium only writes back RGB and gray colors. Others (CMYK, or RGB with a color profile, as in
+/// every PDF made by macOS) would turn black, so set them again as plain RGB.
+priv fn Page.keep_colors(p: Page) needs { Lib } fails { Error } {
+    for i in 0..p.object_count() {
+        let o = p.object(i)?
+        if o.fill() is .Some(c) && !is_black(c) { o.set_fill(c)? }
+        if o.stroke() is .Some(c) && !is_black(c) { o.set_stroke(c)? }
+    }
+}
+
+priv fn is_black(c: [u8; 4]) -> bool { c[0] == 0 && c[1] == 0 && c[2] == 0 }
+
+/// Where a page point lands when the page is drawn `w` by `h` pixels large.
+pub fn Page.to_pixels(p: Page, w: u64, h: u64, x: f64, y: f64) -> (f32, f32) needs { Lib } fails { Error } {
+    let px: i32 = 0
+    let py: i32 = 0
+    let ok = pdfium.sys.Pdfium.page_to_device(p.raw, 0, 0, w.to_i32(), h.to_i32(), 0, x, y, mut px, mut py)
+    check(ok != 0, "map a page position")?
+    (px.to_f32(), py.to_f32())
+}
+
+/// Draw the page, with annotations and form fields, on white. `w * h * 4` RGBA bytes.
+pub fn Page.render(p: Page, d: Doc, w: u64, h: u64) -> Vec<u8> needs { Lib } fails { Error } {
+    let (iw, ih) = (w.to_i32(), h.to_i32())
+    let bitmap = pdfium.sys.Pdfium.new_bitmap(iw, ih, 1)
+    check(bitmap != 0, "make a $w x $h bitmap")?
+    let flags = RENDER_ANNOTATIONS | RENDER_RGBA
+    let _ = pdfium.sys.Pdfium.fill_rect(bitmap, 0, 0, iw, ih, 0xFFFF_FFFF)
+    pdfium.sys.Pdfium.render_page(bitmap, p.raw, 0, 0, iw, ih, 0, flags)
+    if d.form != 0 { pdfium.sys.Pdfium.draw_forms(d.form, bitmap, p.raw, 0, 0, iw, ih, 0, flags) }
+    // PDFium makes 4-byte rows without padding for this format.
+    let tight = pdfium.sys.Pdfium.bitmap_stride(bitmap) == iw * 4
+    let pixels = if tight { copy_bytes(pdfium.sys.Pdfium.bitmap_buffer(bitmap), w * h * 4) } else { [] }
+    pdfium.sys.Pdfium.destroy_bitmap(bitmap)
+    check(tight, "draw the page")?
+    pixels
+}
+
+// -------------------------------------------------------------------- objects
+
+pub fn Object.is_text(o: Object) -> bool needs { Lib } { pdfium.sys.Pdfium.object_type(o.raw) == OBJECT_TEXT }
+
+pub fn Object.matrix(o: Object) -> Option<pdfium.sys.Matrix> needs { Lib } {
+    let m = pdfium.sys.Matrix {}
+    if pdfium.sys.Pdfium.object_matrix(o.raw, mut m) == 0 { .None } else { .Some(m) }
+}
+
+/// Apply `m` on top of the object's own matrix.
+pub fn Object.transform(o: Object, m: pdfium.sys.Matrix) needs { Lib } {
+    pdfium.sys.Pdfium.transform_object(o.raw, m.a.to_f64(), m.b.to_f64(), m.c.to_f64(), m.d.to_f64(),
+        m.e.to_f64(), m.f.to_f64())
+}
+
+pub fn Object.translate(o: Object, dx: f32, dy: f32) needs { Lib } {
+    o.transform(pdfium.sys.Matrix { e: dx, f: dy })
+}
+
+/// The corners of the object's (possibly rotated) bounding box, in page points.
+pub fn Object.quad(o: Object) -> Option<pdfium.sys.Quad> needs { Lib } {
+    let q = pdfium.sys.Quad {}
+    if pdfium.sys.Pdfium.object_quad(o.raw, mut q) == 0 { .None } else { .Some(q) }
+}
+
+/// RGBA.
+pub fn Object.fill(o: Object) -> Option<[u8; 4]> needs { Lib } {
+    let r: u32 = 0
+    let g: u32 = 0
+    let b: u32 = 0
+    let a: u32 = 0
+    if pdfium.sys.Pdfium.fill_color(o.raw, mut r, mut g, mut b, mut a) == 0 { return .None }
+    .Some([r.to_u8(), g.to_u8(), b.to_u8(), a.to_u8()])
+}
+
+pub fn Object.set_fill(o: Object, c: [u8; 4]) needs { Lib } fails { Error } {
+    let ok = pdfium.sys.Pdfium.set_fill_color(o.raw, c[0].to_u32(), c[1].to_u32(), c[2].to_u32(), c[3].to_u32())
+    check(ok != 0, "set the color")?
+}
+
+/// The color of lines, RGBA.
+pub fn Object.stroke(o: Object) -> Option<[u8; 4]> needs { Lib } {
+    let r: u32 = 0
+    let g: u32 = 0
+    let b: u32 = 0
+    let a: u32 = 0
+    if pdfium.sys.Pdfium.stroke_color(o.raw, mut r, mut g, mut b, mut a) == 0 { return .None }
+    .Some([r.to_u8(), g.to_u8(), b.to_u8(), a.to_u8()])
+}
+
+pub fn Object.set_stroke(o: Object, c: [u8; 4]) needs { Lib } fails { Error } {
+    let ok = pdfium.sys.Pdfium.set_stroke_color(o.raw, c[0].to_u32(), c[1].to_u32(), c[2].to_u32(), c[3].to_u32())
+    check(ok != 0, "set the line color")?
+}
+
+/// A new text object, not on any page yet: `insert` or `append` it.
+pub fn Doc.new_text(d: Doc, text: str, font: Font, size: f32) -> Object needs { Lib } fails { Error } {
+    let raw = pdfium.sys.Pdfium.new_text_object(d.raw, font.raw, size)
+    check(raw != 0, "make a text object")?
+    let o = Object { raw }
+    o.set_text(text)?
+    o
+}
+
+pub fn Object.set_text(o: Object, text: str) needs { Lib } fails { Error } {
+    let units = std.utf16.utf8_to_utf16(text)
+    units.push(0)
+    check(pdfium.sys.Pdfium.set_text(o.raw, units) != 0, "set the text")?
+}
+
+/// The text of a text object, as `page_text` reads it.
+pub fn Object.text(o: Object, page_text: TextPage) -> str needs { Lib } {
+    let none: Vec<u16> = [0]
+    let bytes = pdfium.sys.Pdfium.object_text(o.raw, page_text.raw, mut none, 0)
+    if bytes <= 2 { return "" }
+    let units: Vec<u16> = Vec.filled(bytes / 2, 0)
+    let _ = pdfium.sys.Pdfium.object_text(o.raw, page_text.raw, mut units, bytes)
+    decode(units)
+}
+
+/// The font size before the object's matrix scales it.
+pub fn Object.font_size(o: Object) -> f32 needs { Lib } {
+    let size: f32 = 0.0
+    let _ = pdfium.sys.Pdfium.font_size(o.raw, mut size)
+    size
+}
+
+pub fn Object.set_font_size(o: Object, size: f32) needs { Lib } fails { Error } {
+    check(pdfium.sys.Pdfium.set_font_size(o.raw, size) != 0, "set the font size")?
+}
+
+/// `Tr` in the PDF: 0 fills the glyphs, 3 is invisible, 7 only clips; -1 when unknown.
+pub fn Object.render_mode(o: Object) -> i32 needs { Lib } { pdfium.sys.Pdfium.render_mode(o.raw) }
+
+pub fn Object.set_render_mode(o: Object, mode: i32) needs { Lib } fails { Error } {
+    check(pdfium.sys.Pdfium.set_render_mode(o.raw, mode) != 0, "set how the text is drawn")?
+}
+
+/// The font the object uses. Its document owns it.
+pub fn Object.font(o: Object) -> Font needs { Lib } { Font { raw: pdfium.sys.Pdfium.object_font(o.raw) } }
+
+// ----------------------------------------------------------------- page text
+
+pub fn Page.text(p: Page) -> TextPage needs { Lib } fails { Error } {
+    let raw = pdfium.sys.Pdfium.load_text(p.raw)
+    check(raw != 0, "read the page's text")?
+    TextPage { raw }
+}
+
+pub fn TextPage.close(t: TextPage) needs { Lib } { pdfium.sys.Pdfium.close_text(t.raw) }
+
+pub fn TextPage.all(t: TextPage) -> str needs { Lib } {
+    let count = pdfium.sys.Pdfium.count_chars(t.raw)
+    if count <= 0 { return "" }
+    let units: Vec<u16> = Vec.filled(count.to_u64() + 1, 0)
+    let _ = pdfium.sys.Pdfium.text_range(t.raw, 0, count, mut units)
+    decode(units)
+}
+
+/// UTF-16 up to the first NUL.
+priv fn decode(units: Vec<u16>) -> str {
+    let end: u64 = 0
+    while end < units.len() && units[end] != 0 { end += 1 }
+    std.utf16.utf16_to_utf8_lossy(units.view_of()[0..end])
+}
+
+// ---------------------------------------------------------------------- fonts
+
+/// One of the 14 fonts every PDF viewer has, by its PDF name (`Helvetica-Bold`).
+pub fn Doc.standard_font(d: Doc, name: str) -> Font needs { Lib } fails { Error } {
+    let raw: u64 = 0
+    provide { std.mem.Arena } {
+        raw = pdfium.sys.Pdfium.standard_font(d.raw, std.ffi.CStr.from_str(name) ?? c"")
+    }
+    check(raw != 0, "load the font $name")?
+    Font { raw }
+}
+
+/// Embed a TrueType font, with its whole Unicode range.
+pub fn Doc.embed_font(d: Doc, ttf: [u8]) -> Font needs { Lib } fails { Error } {
+    let raw = pdfium.sys.Pdfium.load_font(d.raw, ttf, ttf.len().to_u32(), FONT_TRUETYPE, 1)
+    check(raw != 0, "embed the font")?
+    Font { raw }
+}
+
+/// The font's name in the PDF, with the subset tag if it has one (`ABCDEF+Arial-Bold`).
+pub fn Font.name(f: Font) -> str needs { Lib } {
+    let none: Vec<u8> = [0]
+    // The length includes the final NUL.
+    let len = pdfium.sys.Pdfium.font_name(f.raw, mut none.slice_mut(0, 0))
+    if len <= 1 { return "" }
+    let name = Vec.zeroed_u8(len)
+    let _ = pdfium.sys.Pdfium.font_name(f.raw, mut name)
+    std.text.from_utf8_lossy(name.view_of()[0..len - 1])
+}
+
+/// What a font says about its style.
+@derive(Copy)
+pub struct FontTraits {
+    pub embedded: bool
+    pub mono: bool
+    pub serif: bool
+    pub italic: bool
+    pub bold: bool
+}
+
+pub fn Font.traits(f: Font) -> FontTraits needs { Lib } {
+    let flags = std.num.max(pdfium.sys.Pdfium.font_flags(f.raw), 0)
+    let angle: i32 = 0
+    let slanted = pdfium.sys.Pdfium.font_italic_angle(f.raw, mut angle) != 0 && angle != 0
+    // The flag bits of ISO 32000-1, table 123.
+    FontTraits {
+        embedded: pdfium.sys.Pdfium.font_embedded(f.raw) != 0
+        mono: flags & 1 != 0
+        serif: flags & 2 != 0
+        italic: flags & 64 != 0 || slanted
+        bold: flags & 262144 != 0 || pdfium.sys.Pdfium.font_weight(f.raw) >= 600
+    }
+}

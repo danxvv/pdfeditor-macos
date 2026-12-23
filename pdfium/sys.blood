@@ -1,0 +1,140 @@
+/// The PDFium C API, exactly as `fpdfview.h`, `fpdf_edit.h`, `fpdf_text.h`, `fpdf_save.h` and
+/// `fpdf_formfill.h` of build chromium/8125 declare it. Only `pdfium` uses this namespace.
+///
+/// PDFium's opaque pointers (`FPDF_DOCUMENT`, `FPDF_PAGE`, ...) travel as `u64`; 0 is NULL.
+namespace pdfium.sys
+
+/// `FS_MATRIX`.
+@repr(C) @derive(Copy)
+pub struct Matrix {
+    pub a: f32 = 1.0
+    pub b: f32 = 0.0
+    pub c: f32 = 0.0
+    pub d: f32 = 1.0
+    pub e: f32 = 0.0
+    pub f: f32 = 0.0
+}
+
+/// `FS_QUADPOINTSF`.
+@repr(C) @derive(Copy)
+pub struct Quad {
+    pub x1: f32 = 0.0
+    pub y1: f32 = 0.0
+    pub x2: f32 = 0.0
+    pub y2: f32 = 0.0
+    pub x3: f32 = 0.0
+    pub y3: f32 = 0.0
+    pub x4: f32 = 0.0
+    pub y4: f32 = 0.0
+}
+
+/// `FS_SIZEF`.
+@repr(C) @derive(Copy)
+pub struct Size {
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+}
+
+/// Collects a saved file. PDFium hands it back to `write_block` as its `self` pointer, so the
+/// first two fields are `FPDF_FILEWRITE`; the rest is ours (a growing buffer in the C heap).
+@repr(C) @derive(Copy)
+pub struct Sink {
+    pub version: i32
+    /// The address of `WriteBlock`: (self, data, size) -> 0 to stop.
+    pub write_block: u64
+    pub data: u64
+    pub len: u64
+    pub cap: u64
+}
+
+pub extern service Pdfium {
+    fn init() = "FPDF_InitLibrary"
+    fn last_error() -> u64 = "FPDF_GetLastError"
+
+    // Documents.
+    fn new_document() -> u64 = "FPDF_CreateNewDocument"
+    fn load_document(data: u64, len: u64, password: std.ffi.CStr) -> u64 = "FPDF_LoadMemDocument64"
+    fn close_document(doc: u64) = "FPDF_CloseDocument"
+    fn page_count(doc: u64) -> i32 = "FPDF_GetPageCount"
+    fn page_size(doc: u64, index: i32, mut size: Size) -> i32 = "FPDF_GetPageSizeByIndexF"
+
+    // Pages.
+    fn new_page(doc: u64, index: i32, w: f64, h: f64) -> u64 = "FPDFPage_New"
+    fn load_page(doc: u64, index: i32) -> u64 = "FPDF_LoadPage"
+    fn close_page(page: u64) = "FPDF_ClosePage"
+    fn page_width(page: u64) -> f32 = "FPDF_GetPageWidthF"
+    fn page_height(page: u64) -> f32 = "FPDF_GetPageHeightF"
+    fn generate_content(page: u64) -> i32 = "FPDFPage_GenerateContent"
+    fn page_to_device(page: u64, x: i32, y: i32, w: i32, h: i32, rotate: i32, px: f64, py: f64,
+        mut dx: i32, mut dy: i32) -> i32 = "FPDF_PageToDevice"
+
+    // Page objects.
+    fn count_objects(page: u64) -> i32 = "FPDFPage_CountObjects"
+    fn get_object(page: u64, index: i32) -> u64 = "FPDFPage_GetObject"
+    fn insert_object(page: u64, obj: u64, index: u64) -> i32 = "FPDFPage_InsertObjectAtIndex"
+    fn append_object(page: u64, obj: u64) = "FPDFPage_InsertObject"
+    fn remove_object(page: u64, obj: u64) -> i32 = "FPDFPage_RemoveObject"
+    fn destroy_object(obj: u64) = "FPDFPageObj_Destroy"
+    fn object_type(obj: u64) -> i32 = "FPDFPageObj_GetType"
+    fn object_matrix(obj: u64, mut m: Matrix) -> i32 = "FPDFPageObj_GetMatrix"
+    fn transform_object(obj: u64, a: f64, b: f64, c: f64, d: f64, e: f64, f: f64) = "FPDFPageObj_Transform"
+    fn object_quad(obj: u64, mut q: Quad) -> i32 = "FPDFPageObj_GetRotatedBounds"
+    fn fill_color(obj: u64, mut r: u32, mut g: u32, mut b: u32, mut a: u32) -> i32 = "FPDFPageObj_GetFillColor"
+    fn set_fill_color(obj: u64, r: u32, g: u32, b: u32, a: u32) -> i32 = "FPDFPageObj_SetFillColor"
+    fn stroke_color(obj: u64, mut r: u32, mut g: u32, mut b: u32, mut a: u32) -> i32 = "FPDFPageObj_GetStrokeColor"
+    fn set_stroke_color(obj: u64, r: u32, g: u32, b: u32, a: u32) -> i32 = "FPDFPageObj_SetStrokeColor"
+
+    // Text objects.
+    fn new_text_object(doc: u64, font: u64, size: f32) -> u64 = "FPDFPageObj_CreateTextObj"
+    fn set_text(obj: u64, @ptr text: [u16]) -> i32 = "FPDFText_SetText"
+    fn font_size(obj: u64, mut size: f32) -> i32 = "FPDFTextObj_GetFontSize"
+    fn set_font_size(obj: u64, size: f32) -> i32 = "FPDFTextObj_SetFontSize"
+    fn object_text(obj: u64, text_page: u64, @ptr mut buffer: [u16], bytes: u64) -> u64 = "FPDFTextObj_GetText"
+    fn render_mode(obj: u64) -> i32 = "FPDFTextObj_GetTextRenderMode"
+    fn set_render_mode(obj: u64, mode: i32) -> i32 = "FPDFTextObj_SetTextRenderMode"
+    fn object_font(obj: u64) -> u64 = "FPDFTextObj_GetFont"
+
+    // The text of a whole page.
+    fn load_text(page: u64) -> u64 = "FPDFText_LoadPage"
+    fn close_text(text_page: u64) = "FPDFText_ClosePage"
+    fn count_chars(text_page: u64) -> i32 = "FPDFText_CountChars"
+    fn text_range(text_page: u64, start: i32, count: i32, @ptr mut buffer: [u16]) -> i32 = "FPDFText_GetText"
+
+    // Fonts.
+    fn standard_font(doc: u64, name: std.ffi.CStr) -> u64 = "FPDFText_LoadStandardFont"
+    fn load_font(doc: u64, @ptr data: [u8], len: u32, kind: i32, cid: i32) -> u64 = "FPDFText_LoadFont"
+    fn close_font(font: u64) = "FPDFFont_Close"
+    fn font_name(font: u64, mut buffer: [u8]) -> u64 = "FPDFFont_GetBaseFontName"
+    fn font_embedded(font: u64) -> i32 = "FPDFFont_GetIsEmbedded"
+    fn font_flags(font: u64) -> i32 = "FPDFFont_GetFlags"
+    fn font_weight(font: u64) -> i32 = "FPDFFont_GetWeight"
+    fn font_italic_angle(font: u64, mut angle: i32) -> i32 = "FPDFFont_GetItalicAngle"
+
+    // Rendering.
+    fn new_bitmap(w: i32, h: i32, alpha: i32) -> u64 = "FPDFBitmap_Create"
+    fn destroy_bitmap(bitmap: u64) = "FPDFBitmap_Destroy"
+    fn fill_rect(bitmap: u64, x: i32, y: i32, w: i32, h: i32, argb: u32) -> i32 = "FPDFBitmap_FillRect"
+    fn bitmap_buffer(bitmap: u64) -> u64 = "FPDFBitmap_GetBuffer"
+    fn bitmap_stride(bitmap: u64) -> i32 = "FPDFBitmap_GetStride"
+    fn render_page(bitmap: u64, page: u64, x: i32, y: i32, w: i32, h: i32, rotate: i32, flags: i32) = "FPDF_RenderPageBitmap"
+
+    // Form fields (needed only to draw them).
+    fn init_forms(doc: u64, info: u64) -> u64 = "FPDFDOC_InitFormFillEnvironment"
+    fn exit_forms(form: u64) = "FPDFDOC_ExitFormFillEnvironment"
+    fn draw_forms(form: u64, bitmap: u64, page: u64, x: i32, y: i32, w: i32, h: i32, rotate: i32, flags: i32) = "FPDF_FFLDraw"
+
+    // Saving.
+    fn save_copy(doc: u64, mut out: Sink, flags: u32) -> i32 = "FPDF_SaveAsCopy"
+    @c_symbol("pe_write_block")
+    fn write_block_symbol() -> std.ffi.CFn<fn(std.ffi.MutPtr<Sink>, u64, u64) -> i32>
+}
+
+/// Memory PDFium keeps pointing at after a call returns has to stay put, so it lives in the C heap.
+pub extern service CHeap {
+    fn alloc(len: u64) -> u64 = "malloc"
+    fn resize(ptr: u64, len: u64) -> u64 = "realloc"
+    fn free(ptr: u64) = "free"
+    fn copy(dst: u64, src: u64, len: u64) -> u64 = "memcpy"
+    fn copy_in(dst: u64, @ptr src: [u8], len: u64) -> u64 = "memcpy"
+    fn copy_out(@ptr mut dst: [u8], src: u64, len: u64) -> u64 = "memcpy"
+}

@@ -1,0 +1,70 @@
+namespace app
+
+// Colors (the same palette as the Windows version), as 0xRRGGBB.
+pub const BG: u32 = 0x1e1f24
+pub const PANEL: u32 = 0x2a2b33
+pub const BUTTON: u32 = 0x3a3b45
+pub const FIELD: u32 = 0x17181c
+pub const BORDER: u32 = 0x4a4b57
+pub const ACCENT: u32 = 0x4f8cff
+pub const SUCCESS: u32 = 0x2ecc71
+/// Text on `SUCCESS`.
+pub const ON_SUCCESS: u32 = 0x10241a
+pub const TEXT: u32 = 0xe8e9ee
+pub const MUTED: u32 = 0x9aa0ae
+pub const DANGER: u32 = 0xff6b6b
+pub const WARN: u32 = 0xffb04d
+pub const FIND_HIT: u32 = 0xffa94d
+/// Text that can't be seen on the page, such as an OCR layer.
+pub const INVISIBLE: u32 = 0xb07cff
+/// Background of the text box on the page.
+pub const EDIT_BG: u32 = 0xfff6c4
+pub const WHITE: u32 = 0xffffff
+pub const BLACK: u32 = 0x000000
+
+pub const GUIDE: u32 = 0x22d3ee
+pub const GUIDE_ACTIVE: u32 = 0xa5f3fc
+/// Alignment lines to the page and to other text.
+pub const SMART: u32 = 0xff4fd8
+pub const RULER_BG: u32 = 0x24252c
+/// The part of the ruler the page covers.
+pub const RULER_PAGE: u32 = 0x343641
+pub const RULER_TICK: u32 = 0x808593
+pub const RULER_TEXT: u32 = 0xb0b5c2
+pub const RULER_EDGE: u32 = 0x121317
+
+pub fn color(rgb: u32, alpha: f32 = 1.0) -> ui.Color { ui.Color.from_rgb(rgb, alpha) }
+
+pub fn text_color(c: [u8; 4]) -> ui.Color { ui.Color.srgb(c[0], c[1], c[2], 1.0) }
+
+// -------------------------------------------------------------------- painting
+//
+// These draw on the container that was just opened, before its first child.
+
+priv fn at(r: geom.Rect) -> ui.Rect { ui.Rect.new(r.left, r.top, std.f32.max(r.width(), 0.0), std.f32.max(r.height(), 0.0)) }
+
+pub fn fill(mut v: ui.View<Msg>, r: geom.Rect, c: ui.Color, radius: f32 = 0.0) {
+    if r.width() > 0.0 && r.height() > 0.0 { let _ = v.paint_rect(ui.PaintRect { at: at(r), fill: c, radius }) }
+}
+
+/// A border just outside `r`.
+pub fn outline(mut v: ui.View<Msg>, r: geom.Rect, c: ui.Color, width: f32 = 1.0, radius: f32 = 1.0) {
+    let _ = v.paint_rect(ui.PaintRect { at: at(r.grown(width)), fill: ui.Color.clear(), radius, border_w: width, border_color: c })
+}
+
+/// One line of text with its top-left corner at (x, y).
+pub fn write(mut v: ui.View<Msg>, text: str, x: f32, y: f32, font: ui.Font, c: ui.Color) {
+    if !text.is_empty() { let _ = v.paint_text(text, ui.PaintText { at: ui.Rect.new(x, y, 4000.0, font.size_pt * 1.4), color: c, font }) }
+}
+
+pub fn write_centered(mut v: ui.View<Msg>, text: str, center: geom.Point, font: ui.Font, c: ui.Color) {
+    let w = v.measure_text(text, font)
+    write(mut v, text, center.x - w / 2.0, center.y - font.size_pt * 0.62, font, c)
+}
+
+/// Lay out `body`, one fixed-size node, with its bottom-right corner at `r`'s. Positions left
+/// of or above the container work too.
+pub fn place(mut v: ui.View<Msg>, key: str, r: geom.Rect, body: |mut ui.View<Msg>| -> ()) {
+    if r.right <= 0.0 || r.bottom <= 0.0 { return }
+    v.row(key, ui.Box { w: .Fixed(r.right), h: .Fixed(r.bottom), justify: .End, align: .End }) { mut v => body(mut v) }
+}

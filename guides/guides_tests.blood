@@ -1,0 +1,64 @@
+namespace guides
+
+test "units convert and format" {
+    assert (Unit.Inches.to_points(1.0) - 72.0).abs() < 0.0001
+    assert (Unit.Millimeters.from_points(72.0) - 25.4).abs() < 0.001
+    assert Unit.Millimeters.format(72.0) == "25.4 mm"
+    assert Unit.Points.format(-0.01) == "0.0 pt"
+    assert Unit.Points.format(-1.0) == "-1.0 pt"
+}
+
+test "snapping prefers the closest target, and guides on ties" {
+    let guides: Vec<Guide> = [Guide { orientation: .Vertical, pos: 100.0 }]
+    let objects: Vec<Bounds> = [Bounds { rect: geom.rect(100.0, 10.0, 150.0, 20.0), origin: geom.pt(100.0, 18.0) }]
+    let xs = targets(.Vertical, SnapOptions {}, guides, geom.pt(600.0, 800.0), objects)
+
+    // A left edge at 97 snaps +3 to the guide, which ties with the object's left edge.
+    assert snap([97.0], xs, 6.0) == .Some(Snap { offset: 3.0, pos: 100.0 })
+    let lines: Vec<SnapLine> = []
+    snap_lines(.Vertical, 100.0, xs, Span { from: 40.0, to: 50.0 }, mut lines)
+    assert lines.any({ l => l.kind == .Guide(0) })
+    assert lines.any({ l => l.kind == .Object && l.span == Span { from: 10.0, to: 50.0 } })
+
+    // The page centre (300) is closer than anything else for 302.
+    assert snap([302.0], xs, 6.0) == .Some(Snap { offset: -2.0, pos: 300.0 })
+    // Out of range: no snap.
+    assert snap([250.0], xs, 6.0) == .None
+}
+
+test "object snapping respects locked axes" {
+    let guides: Vec<Guide> = [Guide { orientation: .Vertical, pos: 50.0 }, Guide { orientation: .Horizontal, pos: 200.0 }]
+    let opts = SnapOptions { page: false, objects: false }
+    let page = geom.pt(600.0, 800.0)
+    let xs = targets(.Vertical, opts, guides, page, [])
+    let ys = targets(.Horizontal, opts, guides, page, [])
+    let moved = Bounds { rect: geom.rect(52.0, 150.0, 90.0, 197.0), origin: geom.pt(52.0, 195.0) }
+    let lines: Vec<SnapLine> = []
+    assert snap_object(moved, xs, ys, 6.0, true, true, mut lines) == geom.pt(-2.0, 3.0)
+    assert lines.len() == 2
+    lines.clear()
+    assert snap_object(moved, xs, ys, 6.0, true, false, mut lines) == geom.pt(-2.0, 0.0)
+    assert lines.len() == 1
+}
+
+test "ticks leave room for labels" {
+    let scales: Vec<f32> = [0.05, 0.3, 1.0, 2.83, 7.0, 72.0, 300.0]
+    for s in scales {
+        let t = tick_step(s)
+        assert t.step * s.to_f64() >= 50.0
+        assert t.step * s.to_f64() / t.minors.to_f64() >= 4.0
+    }
+    // Points and inches at 100 %.
+    assert tick_step(1.0) == TickStep { step: 50.0, minors: 5 }
+    assert tick_step(72.0) == TickStep { step: 1.0, minors: 10 }
+}
+
+test "ruler ticks are labelled on both sides of zero" {
+    let t = ticks(0.0, 200.0, 100.0, 1.0, .Points)
+    let labels: Vec<str> = []
+    for tick in t {
+        if tick.size == .Major { labels.push(tick.label.clone()) }
+    }
+    assert std.text.join(labels, " ") == "-100 -50 0 50 100"
+    assert t[0].at == 0.0
+}

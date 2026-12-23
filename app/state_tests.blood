@@ -1,0 +1,336 @@
+namespace app
+
+/// A4 pages. Page 1 has "Hello World" (24 pt, baseline at 72, 700) and "Second line" (12 pt,
+/// at 72, 650); page 2 has "Page two text"; page 3 is empty.
+priv fn sample_pdf() -> Vec<u8> needs { pdfium.Lib } fails { pdfium.Error } {
+    let d = pdfium.Doc.empty()
+    defer d.close()
+    let helvetica = d.standard_font("Helvetica")?
+    let first = d.add_page(595.0, 842.0)?
+    let hello = d.new_text("Hello World", helvetica, 24.0)?
+    hello.translate(72.0, 700.0)
+    first.append(hello)
+    let second = d.new_text("Second line", helvetica, 12.0)?
+    second.translate(72.0, 650.0)
+    first.append(second)
+    first.regenerate()?
+    first.close()
+    let page = d.add_page(595.0, 842.0)?
+    let two = d.new_text("Page two text", helvetica, 14.0)?
+    two.translate(72.0, 700.0)
+    page.append(two)
+    page.regenerate()?
+    page.close()
+    d.add_page(595.0, 842.0)?.close()
+    d.save()?
+}
+
+/// The editor with the sample open from `folder`, in a window where page 1 is shown at 100 %.
+priv fn open_sample(folder: str) -> State needs { Desk } fails { pdfium.Error, std.sys.IoError } {
+    pdfium.init()
+    let path = "$folder/sample.pdf"
+    std.sys.Fs.write(path, sample_pdf()?)?
+    let s = State { fonts: fonts.Installed.scan(), window: ui.WindowInfo { w: 1320.0, h: 880.0, scale: 2.0, focused: true } }
+    send(mut s, .File(.OpenPath(path)))
+    send(mut s, .View(.ZoomTo(1.0)))
+    s
+}
+
+/// What the main loop does with a message, without the window.
+priv fn send(mut s: State, move msg: Msg) needs { Desk } {
+    let c: ui.Cmds<Msg> = ui.Cmds.new()
+    update(mut s, move msg, mut c)
+    if s.prepare().is_some() {
+        s.image = .Some(PageImage { page: s.page, rev: s.page_key().rev, zoom: s.shown_zoom(), density: s.window.scale, image: ui.ImageId { raw: 1 } })
+    }
+}
+
+priv fn press(mut s: State, at: geom.Point, mods: ui.Mods = ui.Mods {}) needs { Desk } { send(mut s, .Pointer(.Down { at, right: false, mods })) }
+
+priv fn move_to(mut s: State, at: geom.Point, mods: ui.Mods = ui.Mods {}) needs { Desk } { send(mut s, .Pointer(.Move { at, mods })) }
+
+priv fn click(mut s: State, at: geom.Point) needs { Desk } {
+    press(mut s, at)
+    send(mut s, .Pointer(.Up))
+}
+
+priv fn drag(mut s: State, from: geom.Point, to: geom.Point, mods: ui.Mods = ui.Mods {}) needs { Desk } {
+    press(mut s, from, mods)
+    move_to(mut s, from.add(to.sub(from).scaled(0.5)), mods)
+    move_to(mut s, to, mods)
+    send(mut s, .Pointer(.Up))
+}
+
+/// Middle of the text object that says `text`, in the page view.
+priv fn middle_of(s: State, text: str) -> geom.Point {
+    let .Some(f) = s.frame() else { return geom.Point {} }
+    for i in 0..s.items.len() {
+        if s.items[i].text == text { return f.around(s.bounds[i]).center() }
+    }
+    geom.Point {}
+}
+
+priv fn texts(s: State) -> str {
+    let out: Vec<str> = []
+    for i in s.items { out.push(i.text.clone()) }
+    std.text.join(out, " | ")
+}
+
+priv fn status_text(s: State) -> str { if s.status is .Some(now) { now.text.clone() } else { "" } }
+
+/// The task queued last, removed from the queue.
+priv fn take_task(mut s: State) -> Option<Task> {
+    let last = try { s.tasks.pop()? }
+    last.ok()
+}
+
+test "click text, type, apply and undo" {
+    provide { std.sys.Host, pdfium.sys.Pdfium, pdfium.sys.CHeap } {
+        let dir = std.r#test.TempDir.with_prefix("pdfeditor")?
+        defer dir.close_quiet()
+        let s = open_sample(dir.path())?
+        assert s.page_count() == 3 && status_text(s) == "Opened sample.pdf"
+        assert texts(s) == "Hello World | Second line"
+        assert s.title() == "sample.pdf - PDF Editor"
+
+        // Clicking text opens the editor on it, with the keyboard in the page view.
+        click(mut s, middle_of(s, "Hello World"))
+        let .Some(e) = s.editor else { assert false; return }
+        assert e.text.text == "Hello World" && e.size == 24.0 && !s.is_dirty()
+        send(mut s, .Edit(.SelectAll))
+        send(mut s, .Edit(.Type("Hola")))
+        send(mut s, .Edit(.Type(" mundo")))
+        assert s.is_dirty() && s.title() == "sample.pdf * - PDF Editor"
+
+        // Clicking other text applies the edit and opens the other one.
+        click(mut s, middle_of(s, "Second line"))
+        assert texts(s) == "Hola mundo | Second line"
+        let .Some(other) = s.editor else { assert false; return }
+        assert other.text.text == "Second line"
+
+        // Esc closes the editor without a change; undo brings the text back.
+        send(mut s, .Edit(.Type("!!!")))
+        send(mut s, .Edit(.Escape))
+        assert s.editor is .None && texts(s) == "Hola mundo | Second line"
+        send(mut s, .Edit(.Undo))
+        assert texts(s) == "Hello World | Second line" && status_text(s) == "Undone" && !s.is_dirty()
+        send(mut s, .Edit(.Redo))
+        assert texts(s) == "Hola mundo | Second line"
+
+        // Deleting the text being edited.
+        click(mut s, middle_of(s, "Second line"))
+        send(mut s, .Edit(.DeleteEdited))
+        assert texts(s) == "Hola mundo" && s.editor is .None
+        s.close_document()
+    }
+}
+
+test "drag text: freely, along one axis, and snapped" {
+    provide { std.sys.Host, pdfium.sys.Pdfium, pdfium.sys.CHeap } {
+        let dir = std.r#test.TempDir.with_prefix("pdfeditor")?
+        defer dir.close_quiet()
+        let s = open_sample(dir.path())?
+        let free = ui.Mods { cmd: true }
+        let start = s.items[0].origin
+
+        // Cmd: no snapping. The page's y axis points up.
+        let at = middle_of(s, "Hello World")
+        drag(mut s, at, at.add(geom.pt(33.0, 21.0)), free)
+        let moved = s.items[0].origin
+        assert (moved.x - start.x - 33.0).abs() < 0.2 && (moved.y - start.y + 21.0).abs() < 0.2
+        assert status_text(s) == "Text moved" && s.editor is .None
+
+        // Shift: only along the axis that moved most.
+        let again = middle_of(s, "Hello World")
+        drag(mut s, again, again.add(geom.pt(50.0, 9.0)), ui.Mods { shift: true, cmd: true })
+        assert (s.items[0].origin.x - moved.x - 50.0).abs() < 0.2 && (s.items[0].origin.y - moved.y).abs() < 0.01
+
+        // Dropped 3 points right of a guide, it snaps onto it.
+        send(mut s, .Edit(.Undo))
+        send(mut s, .Edit(.Undo))
+        send(mut s, .Guide(.ToggleSnapPage))
+        send(mut s, .Guide(.ToggleSnapObjects))
+        send(mut s, .View(.Typed { field: .NewGuide, text: guides.fixed(guides.Unit.from_points(.Millimeters, 150.0).to_f64(), 4) }))
+        send(mut s, .Guide(.Add))
+        let second = middle_of(s, "Second line")
+        drag(mut s, second, second.add(geom.pt(81.0, 40.0)))
+        assert (s.items[1].origin.x - 150.0).abs() < 0.2
+
+        // A press that barely moves is a click.
+        let p = middle_of(s, "Hello World")
+        drag(mut s, p, p.add(geom.pt(1.0, 1.0)))
+        assert s.editor.is_some()
+        s.close_document()
+    }
+}
+
+test "add new text where the page was clicked" {
+    provide { std.sys.Host, pdfium.sys.Pdfium, pdfium.sys.CHeap } {
+        let dir = std.r#test.TempDir.with_prefix("pdfeditor")?
+        defer dir.close_quiet()
+        let s = open_sample(dir.path())?
+        send(mut s, .View(.SetTool(.AddText)))
+        send(mut s, .Guide(.ToggleSnap))
+        let .Some(f) = s.frame() else { assert false; return }
+        // 100 points from the left and 300 from the top of the page.
+        click(mut s, f.to_view(geom.pt(100.0, 300.0)))
+        send(mut s, .View(.Typed { field: .TextSize, text: "20" }))
+        send(mut s, .View(.Typed { field: .HexColor, text: "#ff0000" }))
+        send(mut s, .Edit(.Type("Two\nlines")))
+        send(mut s, .Edit(.Commit))
+        assert texts(s) == "Hello World | Second line | Two | lines"
+        let two = s.items[2]
+        assert (two.origin.x - 100.0).abs() < 0.2 && (two.origin.y - (842.0 - 300.0 - 20.0 * ASCENT)).abs() < 1.0
+        assert two.color[0] == 255 && two.color[1] == 0 && (two.size - 20.0).abs() < 0.1
+
+        // The next new text starts with the same looks, and empty text adds nothing.
+        assert s.new_text.size == 20.0 && s.tool == .AddText
+        click(mut s, f.to_view(geom.pt(100.0, 500.0)))
+        send(mut s, .Edit(.Commit))
+        assert s.items.len() == 4
+        send(mut s, .Edit(.Escape))
+        assert s.tool == .Select
+        s.close_document()
+    }
+}
+
+test "guides come out of the rulers, move, snap and go away" {
+    provide { std.sys.Host, pdfium.sys.Pdfium, pdfium.sys.CHeap } {
+        let dir = std.r#test.TempDir.with_prefix("pdfeditor")?
+        defer dir.close_quiet()
+        let s = open_sample(dir.path())?
+        let .Some(f) = s.frame() else { assert false; return }
+        assert f.zoom == 1.0
+        let free = ui.Mods { cmd: true }
+
+        // From the left ruler: a vertical guide.
+        drag(mut s, geom.pt(5.0, 300.0), f.to_view(geom.pt(200.0, 300.0)), free)
+        assert s.guides.list.len() == 1 && s.guides.list[0].orientation == .Vertical
+        assert (s.guides.list[0].pos - 200.0).abs() < 0.01
+        // Near the page's centre it snaps there.
+        drag(mut s, f.to_view(geom.pt(200.0, 700.0)), f.to_view(geom.pt(295.0, 700.0)))
+        assert s.guides.list[0].pos == 297.5
+        // Shift stops on ruler ticks (here every 2 mm).
+        drag(mut s, f.to_view(geom.pt(297.5, 700.0)), f.to_view(geom.pt(400.0, 700.0)), ui.Mods { shift: true })
+        let tick = guides.minor_tick_points(.Millimeters, 1.0)
+        let ticks = s.guides.list[0].pos / tick
+        assert (ticks - ticks.round()).abs() < 0.001
+
+        // Hidden and locked guides can't be grabbed.
+        send(mut s, .Guide(.ToggleLock))
+        assert s.spot_at(f, f.to_view(geom.pt(s.guides.list[0].pos, 700.0))) == .Page
+        send(mut s, .Guide(.ToggleLock))
+
+        // Dragged back onto a ruler, it's removed.
+        drag(mut s, f.to_view(geom.pt(s.guides.list[0].pos, 700.0)), geom.pt(5.0, 700.0))
+        assert s.guides.list.is_empty() && status_text(s) == "Guide removed"
+        // From the top ruler, and dropped outside the page area: nothing.
+        drag(mut s, geom.pt(300.0, 5.0), geom.pt(300.0, 8.5))
+        assert s.guides.list.is_empty()
+        assert !s.is_dirty()
+        s.close_document()
+    }
+}
+
+test "find, step through matches and replace all" {
+    provide { std.sys.Host, pdfium.sys.Pdfium, pdfium.sys.CHeap } {
+        let dir = std.r#test.TempDir.with_prefix("pdfeditor")?
+        defer dir.close_quiet()
+        let s = open_sample(dir.path())?
+        send(mut s, .Find(.Open))
+        send(mut s, .Find(.Query("e")))
+        send(mut s, .Find(.Run))
+        assert s.find.results.len() == 3 && s.page == 0
+        send(mut s, .Find(.Previous))
+        assert s.page == 1 && texts(s) == "Page two text"
+        send(mut s, .Find(.Next))
+        assert s.page == 0 && s.find.current == .Some(0)
+
+        send(mut s, .Find(.Replacement("o")))
+        send(mut s, .Find(.ReplaceAll))
+        assert texts(s) == "Hollo World | Socond lino"
+        assert status_text(s) == "Replaced 5 occurrence(s)"
+        send(mut s, .Edit(.Undo))
+        assert texts(s) == "Hello World | Second line" && !s.is_dirty()
+
+        send(mut s, .Find(.Query("nowhere")))
+        send(mut s, .Find(.Run))
+        assert status_text(s) == "No matches for “nowhere”"
+        s.close_document()
+    }
+}
+
+test "unsaved changes are not lost when closing" {
+    provide { std.sys.Host, pdfium.sys.Pdfium, pdfium.sys.CHeap } {
+        let dir = std.r#test.TempDir.with_prefix("pdfeditor")?
+        defer dir.close_quiet()
+        let s = open_sample(dir.path())?
+        send(mut s, .File(.Close))
+        assert take_task(mut s) == .Some(.Quit)
+
+        // An edit that's still open counts as a change.
+        click(mut s, middle_of(s, "Second line"))
+        send(mut s, .Edit(.Type(" edited")))
+        send(mut s, .File(.Close))
+        assert take_task(mut s) == .Some(.ConfirmDiscard { name: "sample.pdf", what: "closing", next: .Quit })
+        send(mut s, .File(.Confirmed { choice: .Cancel, next: .Quit }))
+        assert s.tasks.is_empty() && s.editor.is_some()
+        send(mut s, .File(.Confirmed { choice: .Save, next: .Quit }))
+        assert take_task(mut s) == .Some(.Quit) && !s.is_dirty()
+
+        // It really is in the file.
+        let path = "${dir.path()}/sample.pdf"
+        send(mut s, .File(.OpenPath(path)))
+        assert texts(s) == "Hello World | Second line edited"
+
+        // Save As suggests a name, adds the extension and moves on to the new file.
+        send(mut s, .File(.SaveAs))
+        assert take_task(mut s) == .Some(.PickSavePath { folder: .Some(dir.path().clone()), name: "sample-edited.pdf", next: .Nothing })
+        send(mut s, .File(.SaveTo { path: "${dir.path()}/copy", next: .Nothing }))
+        assert std.sys.Fs.exists("${dir.path()}/copy.pdf")? && s.title() == "copy.pdf - PDF Editor"
+
+        send(mut s, .File(.ExportTo("${dir.path()}/all.txt")))
+        assert std.sys.Fs.read_text("${dir.path()}/all.txt")?.contains("----- Page 2 -----\nPage two text")
+
+        // A failed save says so and keeps the changes.
+        click(mut s, middle_of(s, "Hello World"))
+        send(mut s, .Edit(.Type("!")))
+        send(mut s, .File(.SaveTo { path: "${dir.path()}/missing/folder.pdf", next: .Quit }))
+        assert take_task(mut s) is .Some(.ShowError { .. })
+        assert s.tasks.is_empty()
+        s.close_document()
+    }
+}
+
+test "zoom keeps the spot under the pointer, and pages keep to the document" {
+    provide { std.sys.Host, pdfium.sys.Pdfium, pdfium.sys.CHeap } {
+        let dir = std.r#test.TempDir.with_prefix("pdfeditor")?
+        defer dir.close_quiet()
+        let s = open_sample(dir.path())?
+        let at = geom.pt(400.0, 500.0)
+        move_to(mut s, at)
+        let .Some(before) = s.frame() else { assert false; return }
+        send(mut s, .View(.Pinch(2.5)))
+        assert s.zoom.settling
+        let .Some(after) = s.frame() else { assert false; return }
+        assert after.zoom == 2.5
+        let gap = after.to_display(at).sub(before.to_display(at))
+        assert gap.x.abs() < 0.5 && gap.y.abs() < 0.5
+        send(mut s, .Pointer(.Wheel { at, dx: 0.0, dy: 100000.0, mods: ui.Mods {} }))
+        assert s.scroll.y == after.max_scroll.y
+
+        send(mut s, .View(.LastPage))
+        assert s.page == 2 && s.scroll.y == 0.0 && s.items.is_empty()
+        send(mut s, .View(.NextPage))
+        assert s.page == 2
+        send(mut s, .View(.Typed { field: .PageNumber, text: "2" }))
+        assert s.page == 1 && s.field_text(.PageNumber) == "2"
+        send(mut s, .View(.Typed { field: .PageNumber, text: "" }))
+        assert s.page == 1 && s.field_text(.PageNumber) == ""
+        send(mut s, .View(.InField(false)))
+        assert s.field_text(.PageNumber) == "2"
+        send(mut s, .View(.FirstPage))
+        assert s.page == 0
+        s.close_document()
+    }
+}

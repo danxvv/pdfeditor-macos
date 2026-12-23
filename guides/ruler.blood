@@ -1,0 +1,65 @@
+namespace guides
+
+/// Thickness of the rulers along the top and left of the page view.
+pub const RULER_SIZE: f32 = 20.0
+
+@derive(Copy, Eq, Show)
+pub struct TickStep {
+    /// Major tick spacing, in units.
+    pub step: f64
+    /// Subdivisions between major ticks.
+    pub minors: u64
+}
+
+/// Tick spacing for a ruler showing `per_unit` screen points per unit. Labelled ticks need
+/// about 50 points of room.
+pub fn tick_step(per_unit: f32) -> TickStep {
+    let scale = std.f64.max(per_unit.to_f64(), 0.000000001)
+    let power = 0.0001
+    for _ in 0..14 {
+        if power * scale >= 50.0 { return TickStep { step: power, minors: 10 } }
+        if 2.0 * power * scale >= 50.0 { return TickStep { step: 2.0 * power, minors: 4 } }
+        if 5.0 * power * scale >= 50.0 { return TickStep { step: 5.0 * power, minors: 5 } }
+        power *= 10.0
+    }
+    TickStep { step: power, minors: 10 }
+}
+
+/// Distance between the smallest ruler ticks, in display points.
+pub fn minor_tick_points(u: Unit, zoom: f32) -> f32 {
+    let t = tick_step(u.points_per_unit() * zoom)
+    (t.step * u.points_per_unit().to_f64() / t.minors.to_f64()).to_f32()
+}
+
+@derive(Copy, Eq, Show)
+pub enum TickSize { Major, Half, Minor }
+
+pub struct Tick {
+    /// Screen position along the ruler.
+    pub at: f32
+    pub size: TickSize
+    /// The value, on major ticks only.
+    pub label: str
+}
+
+/// The ticks to draw between screen positions `lo` and `hi`; `origin` is where the page's
+/// zero is.
+pub fn ticks(lo: f32, hi: f32, origin: f32, zoom: f32, u: Unit) -> Vec<Tick> {
+    let per_unit = u.points_per_unit() * zoom
+    let t = tick_step(per_unit)
+    let gap = t.step * per_unit.to_f64() / t.minors.to_f64()
+    let decimals: u64 = if t.step >= 1.0 { 0 } else { (-std.f64.log10(t.step)).ceil().to_u64() }
+    let minors = t.minors.to_i64()
+    let first = ((lo - origin).to_f64() / gap).floor().to_i64()
+    let last = std.num.min(((hi - origin).to_f64() / gap).ceil().to_i64(), first + 5000)
+    let out: Vec<Tick> = []
+    let k = first
+    while k <= last {
+        let rest = ((k % minors) + minors) % minors
+        let size: TickSize = if rest == 0 { .Major } else if minors % 2 == 0 && rest == minors / 2 { .Half } else { .Minor }
+        let label = if rest == 0 { fixed((k / minors).to_f64() * t.step, decimals) } else { "" }
+        out.push(Tick { at: origin + (k.to_f64() * gap).to_f32(), size, label })
+        k += 1
+    }
+    out
+}

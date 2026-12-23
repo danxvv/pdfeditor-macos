@@ -1,0 +1,26 @@
+namespace app
+
+test "zoom steps" {
+    assert step_in(1.0) == 1.25
+    assert step_in(1.1) == 1.25
+    assert step_in(4.0) == 8.0
+    assert step_out(1.0) == 0.75
+    assert step_out(0.25) == 0.1
+}
+
+test "zoom modes fit the page" {
+    let letter = geom.pt(612.0, 792.0)
+    let room = geom.pt(612.0 + 2.0 * PAGE_MARGIN + 16.0, 400.0)
+    let z = Zoom { mode: .FitWidth }
+    assert (z.effective(room, letter) - 1.0).abs() < 0.0001
+    z.mode = .FitPage
+    assert (z.effective(room, letter) - (400.0 - 2.0 * PAGE_MARGIN) / 792.0).abs() < 0.0001
+    z.mode = .Auto
+    assert z.effective(room.scaled(3.0), letter) == 1.25
+    assert z.label(1.25) == "Auto (125%)"
+    z.set(100.0)
+    assert z.effective(room, letter) == 8.0 && z.settling
+    z.jump(2.0)
+    assert z.mode == .Custom && z.effective(room, letter) == 2.0 && !z.settling
+    assert z.label(2.0) == "200%"
+}

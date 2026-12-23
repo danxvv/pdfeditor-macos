@@ -1,0 +1,147 @@
+namespace app
+
+// The window: what happens between messages. `turn` handles one round of events and then
+// brings the images, title and cursor up to date; `run_tasks` shows native dialogs.
+
+/// The app's windows. There is one.
+@derive(Copy, Eq)
+pub enum Win { Main }
+
+/// Thumbnails drawn per turn, so the window stays responsive.
+priv const THUMBS_PER_TURN: u64 = 2
+
+/// Handle events once. Returns false when the app should quit. `native` is `mac.watch`'s file
+/// descriptor.
+pub fn turn(mut r: ui.app.Runner<Win, Msg>, mut s: State, native: Option<i32>) -> bool needs { Desk, ui.WindowHost } {
+    let spec = ui.app.WindowSpec { kind: .Standard { initial_size: ui.app.Size.new(1320.0, 880.0), min: .Some(ui.app.Size.new(910.0, 480.0)) } }
+    let running = r.next(mut s,
+        { s, mut sh =>
+            sh.window_with(.Main, s.title(), spec)
+            sh.on_change({ w => .Window(w) })
+            sh.on_close(.File(.Close))
+            sh.on_quit(.File(.Close))
+            if native is .Some(fd) { sh.fd(fd, .Native) }
+        },
+        { _w, s, mut v => draw(s, mut v) },
+        { mut s, move m, mut c => update(mut s, move m, mut c) })
+    if running { refresh(mut r, mut s) }
+    running
+}
+
+/// Deliver a message from outside the event loop.
+pub fn send_msg(mut r: ui.app.Runner<Win, Msg>, mut s: State, move msg: Msg) needs { Desk, ui.WindowHost } {
+    let _ = r.send(mut s, .Main, move msg, { mut s, move m, mut c => update(mut s, move m, mut c) })
+    refresh(mut r, mut s)
+    r.invalidate(.Main)
+}
+
+/// Draw the page and thumbnails that changed, and update the title, cursor and input method.
+priv fn refresh(mut r: ui.app.Runner<Win, Msg>, mut s: State) needs { Desk, ui.WindowHost } {
+    if s.window.w <= 0.0 { return }
+    let before = s.items_key
+    let text_before = s.page_text_key
+    if s.prepare() is .Some(page) {
+        let image = ui.ImageId.none()
+        let _ = r.with_window(.Main, { mut w => image = w.upload_image(page.rgba, page.width, page.height) })
+        if s.image is .Some(old) { s.stale_images.push(old.image) }
+        s.image = .Some(PageImage { page: s.page, rev: s.page_key().rev, zoom: s.shown_zoom(), density: s.window.scale, image })
+        r.invalidate(.Main)
+    }
+    if s.items_key != before || s.page_text_key != text_before { r.invalidate(.Main) }
+    for _ in 0..THUMBS_PER_TURN {
+        let .Some(page) = s.stale_thumb() else { break }
+        let image = ui.ImageId.none()
+        if s.draw_thumb(page) is .Some(t) {
+            let _ = r.with_window(.Main, { mut w => image = w.upload_image(t.rgba, t.width, t.height) })
+        }
+        if s.thumbs.lookup(page) is .Some(old) { s.stale_images.push(old.image) }
+        let rev = if s.doc is .Some(d) { d.page_rev(page) } else { 0 }
+        s.thumbs.insert(page, Thumb { rev, scale: s.thumb_scale(page), image })
+        r.invalidate(.Main)
+    }
+    let cursor = s.cursor()
+    let ime = s.ime_cursor()
+    let stale = std.mem.take(mut s.stale_images)
+    let _ = r.with_window(.Main, { mut w =>
+        for id in stale { w.release_image(id) }
+        let _ = w.set_cursor(cursor)
+        // Accents and dead keys only work while the system knows where text goes.
+        if ime is .Some(at) { let _ = w.set_ime_cursor(at) }
+    })
+}
+
+/// Where the system should show accent menus: at the open editor.
+priv fn State.ime_cursor(s: State) -> Option<ui.ImeCursor> {
+    if s.in_field { return .None }
+    let .Some(e) = s.editor else { return .Some(ui.ImeCursor.inactive()) }
+    let .Some(f) = s.frame() else { return .None }
+    let view = s.viewer_rect()
+    let at = match e.target {
+        .Existing(item) => {
+            let b = f.around(item_bounds(s.to_display, item))
+            geom.pt(b.left, b.top)
+        }
+        .New(p) => f.to_view(s.to_display.apply(p))
+    }
+    let size = e.size * f.zoom * 1.3
+    .Some(ui.ImeCursor.at(ui.Rect.new(view.left + at.x, view.top + at.y, 2.0, size), 0, 0))
+}
+
+/// Show the dialogs that were asked for, and deliver the answers.
+pub fn run_tasks(mut r: ui.app.Runner<Win, Msg>, mut s: State) needs { Desk, ui.WindowHost, ui.desktop.Host, mac.Shim } {
+    while !s.tasks.is_empty() {
+        for t in std.mem.take(mut s.tasks) {
+            if run_task(mut r, t) is .Some(answer) { send_msg(mut r, mut s, answer.clone()) }
+        }
+    }
+}
+
+priv fn run_task(mut r: ui.app.Runner<Win, Msg>, t: Task) -> Option<Msg> needs { ui.WindowHost, ui.desktop.Host, mac.Shim } {
+    match t {
+        .PickFile(folder) => {
+            let picked = ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some("Open PDF"), directory: folder.clone(), allowed_extensions: ["pdf"] }) ?? .None
+            if picked is .Some(paths) && !paths.is_empty() { return .Some(.File(.Picked(paths[0].clone()))) }
+            .None
+        }
+        .PickSavePath { folder, name, next } => {
+            let picked = ui.desktop.save_file(ui.desktop.SaveFileOptions { title: .Some("Save PDF as"), directory: folder.clone(), default_name: .Some(name.clone()), allowed_extensions: ["pdf"] }) ?? .None
+            if picked is .Some(path) { return .Some(.File(.SaveTo { path: path.clone(), next: next.clone() })) }
+            .None
+        }
+        .PickExportPath { folder, name } => {
+            let picked = ui.desktop.save_file(ui.desktop.SaveFileOptions { title: .Some("Export text"), directory: folder.clone(), default_name: .Some(name.clone()), allowed_extensions: ["txt"] }) ?? .None
+            if picked is .Some(path) { return .Some(.File(.ExportTo(path.clone()))) }
+            .None
+        }
+        .ConfirmDiscard { name, what, next } => .Some(.File(.Confirmed { choice: mac.ask_save(name, what), next: next.clone() }))
+        .AskPassword { name, wrong } => .Some(.File(.Password(mac.ask_password(name, wrong))))
+        .ShowError { title, text } => {
+            mac.show_error(title, text)
+            .None
+        }
+        .Copy(text) => {
+            let _ = r.with_window(.Main, { mut w => { let _ = w.clipboard_write(text) } })
+            .None
+        }
+        .Paste => {
+            let text = ""
+            let _ = r.with_window(.Main, { mut w => text = w.clipboard_read() ?? "" })
+            if text.is_empty() { .None } else { .Some(.Edit(.Type(text))) }
+        }
+        .Quit => {
+            r.request_quit()
+            .None
+        }
+    }
+}
+
+/// Files opened from Finder or dropped on the window, and trackpad pinches.
+pub fn read_native_events(mut r: ui.app.Runner<Win, Msg>, mut s: State) needs { Desk, ui.WindowHost, mac.Shim } {
+    while mac.next_event() is .Some(e) {
+        send_msg(mut r, mut s, match e {
+            .Open(path) => .File(.OpenPath(path.clone()))
+            .DragOver(inside) => .File(.DragOver(inside))
+            .Pinch(factor) => .View(.Pinch(factor))
+        })
+    }
+}

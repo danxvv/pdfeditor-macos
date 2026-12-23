@@ -1,0 +1,97 @@
+namespace app
+
+// Guides as the user works with them: the list, the settings, and snapping. Guides are
+// never written to the PDF and aren't part of undo.
+
+@derive(Copy, Eq, Show)
+pub enum GuideMsg {
+    Add
+    Remove { index: u64 }
+    Clear
+    ToggleRulers
+    ToggleGuides
+    ToggleLock
+    ToggleSnap
+    ToggleSnapGuides
+    ToggleSnapPage
+    ToggleSnapObjects
+    SetUnit { unit: guides.Unit }
+    /// Orientation of the "New guide" form.
+    NewIs { orientation: guides.Orientation }
+}
+
+pub struct GuideState {
+    pub list: Vec<guides.Guide> = []
+    pub show_rulers: bool = true
+    pub show: bool = true
+    pub lock: bool = false
+    pub snap: guides.SnapOptions = guides.SnapOptions {}
+    pub unit: guides.Unit = .Millimeters
+    /// The "New guide" form; the position is in display points.
+    pub new_orientation: guides.Orientation = .Vertical
+    pub new_pos: f32 = 72.0
+}
+
+/// Guides that can be snapped to (hidden guides don't attract anything).
+priv fn GuideState.snappable(g: GuideState) -> Vec<guides.Guide> { if g.show { g.list.clone() } else { [] } }
+
+pub fn State.on_guide(mut s: State, m: GuideMsg) {
+    match m {
+        .Add => {
+            s.guides.list.push(guides.Guide { orientation: s.guides.new_orientation, pos: s.guides.new_pos })
+            s.guides.show = true
+        }
+        .Remove(index) => {
+            s.popup = .None
+            s.remove_guide(index)
+        }
+        .Clear => {
+            s.popup = .None
+            let n = s.guides.list.len()
+            s.guides.list = []
+            if n > 0 { s.say(.Info, "Removed $n guide(s)") }
+        }
+        .ToggleRulers => {
+            s.popup = .None
+            s.guides.show_rulers = !s.guides.show_rulers
+        }
+        .ToggleGuides => { s.guides.show = !s.guides.show }
+        .ToggleLock => { s.guides.lock = !s.guides.lock }
+        .ToggleSnap => { s.guides.snap.enabled = !s.guides.snap.enabled }
+        .ToggleSnapGuides => { s.guides.snap.guides = !s.guides.snap.guides }
+        .ToggleSnapPage => { s.guides.snap.page = !s.guides.snap.page }
+        .ToggleSnapObjects => { s.guides.snap.objects = !s.guides.snap.objects }
+        .SetUnit(unit) => {
+            s.popup = .None
+            s.guides.unit = unit
+        }
+        .NewIs(orientation) => { s.guides.new_orientation = orientation }
+    }
+}
+
+pub fn State.remove_guide(mut s: State, index: u64) {
+    if index >= s.guides.list.len() { return }
+    let _ = s.guides.list.remove(index) catch { std.NotFound { .. } => { return } }
+    s.say(.Info, "Guide removed")
+}
+
+/// Lines that things on the current page can snap to. `skip` leaves out the text object being
+/// moved; invisible text (for example an OCR layer) never attracts anything.
+pub fn State.snap_targets(s: State, o: guides.Orientation, with_guides: bool, skip: Option<u64>) -> Vec<guides.SnapTarget> {
+    let objects: Vec<guides.Bounds> = []
+    for i in 0..s.bounds.len() {
+        let skipped = skip is .Some(index) && index == s.items[i].index
+        if s.items[i].visible && !skipped { objects.push(s.bounds[i]) }
+    }
+    guides.targets(o, s.guides.snap, if with_guides { s.guides.snappable() } else { [] }, s.sizes[s.page], objects)
+}
+
+/// The correction that snaps `moved` (text object `skip`); records feedback lines.
+pub fn State.snap_bounds(s: State, f: Frame, moved: guides.Bounds, skip: Option<u64>, free_x: bool, free_y: bool, mut lines: Vec<guides.SnapLine>) -> geom.Point {
+    let xs = s.snap_targets(.Vertical, true, skip)
+    let ys = s.snap_targets(.Horizontal, true, skip)
+    guides.snap_object(moved, xs, ys, guides.SNAP_DISTANCE / f.zoom, free_x, free_y, mut lines)
+}
+
+/// Snapping is on, and not held off with Cmd.
+pub fn State.is_snapping(s: State) -> bool { s.guides.snap.enabled && !s.mods.cmd }

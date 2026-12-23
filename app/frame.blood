@@ -1,0 +1,104 @@
+namespace app
+
+// Where things are in the window, in points.
+
+pub const TOOLBAR_HEIGHT: f32 = 46.0
+pub const STATUS_HEIGHT: f32 = 26.0
+/// Width of the strip that resizes a panel.
+pub const EDGE_WIDTH: f32 = 5.0
+/// Height of one thumbnail, including its page number.
+pub const THUMB_ROW: f32 = 196.0
+
+/// The page view, relative to its own top-left corner. Converts display points (see
+/// `guides`) to positions in the view and back.
+@derive(Copy)
+pub struct Frame {
+    /// Size of the page view, rulers included.
+    pub size: geom.Point
+    /// The area the page scrolls in.
+    pub content: geom.Rect
+    /// The page.
+    pub page: geom.Rect
+    pub zoom: f32
+    /// Largest scroll offsets.
+    pub max_scroll: geom.Point
+}
+
+/// The page view, in window coordinates.
+pub fn State.viewer_rect(s: State) -> geom.Rect {
+    let left: f32 = if s.doc.is_some() && s.show_thumbs { s.thumbs_width + EDGE_WIDTH } else { 0.0 }
+    let side: f32 = if s.doc.is_some() && s.show_side { s.side_width + EDGE_WIDTH } else { 0.0 }
+    geom.rect(left, TOOLBAR_HEIGHT, std.f32.max(s.window.w - side, left), std.f32.max(s.window.h - STATUS_HEIGHT, TOOLBAR_HEIGHT))
+}
+
+pub fn State.frame(s: State) -> Option<Frame> {
+    if s.page >= s.sizes.len() { return .None }
+    let view = s.viewer_rect()
+    let size = geom.pt(view.width(), view.height())
+    let ruler = if s.guides.show_rulers { guides.RULER_SIZE } else { 0.0 }
+    let content = geom.rect(ruler, ruler, std.f32.max(size.x, ruler), std.f32.max(size.y, ruler))
+    let page_size = s.sizes[s.page]
+    let zoom = s.zoom.effective(geom.pt(content.width(), content.height()), page_size)
+    let shown = page_size.scaled(zoom)
+    // The page is centred across, and at the top.
+    let wide = std.f32.max(shown.x + 2.0 * PAGE_MARGIN, content.width())
+    let tall = std.f32.max(shown.y + 2.0 * PAGE_MARGIN, content.height())
+    let max_scroll = geom.pt(wide - content.width(), tall - content.height())
+    let scroll = clamp_scroll(s.scroll, max_scroll)
+    let left = (content.left + (wide - shown.x) / 2.0 - scroll.x).round()
+    let top = (content.top + PAGE_MARGIN - scroll.y).round()
+    .Some(Frame { size, content, page: geom.rect(left, top, left + shown.x, top + shown.y), zoom, max_scroll })
+}
+
+pub fn clamp_scroll(p: geom.Point, max: geom.Point) -> geom.Point {
+    geom.pt(std.num.clamp(p.x, 0.0, max.x), std.num.clamp(p.y, 0.0, max.y))
+}
+
+pub fn Frame.to_view(f: Frame, p: geom.Point) -> geom.Point { geom.pt(f.page.left, f.page.top).add(p.scaled(f.zoom)) }
+
+pub fn Frame.to_display(f: Frame, p: geom.Point) -> geom.Point { p.sub(geom.pt(f.page.left, f.page.top)).scaled(1.0 / f.zoom) }
+
+/// View coordinate of a line of orientation `o` at display position `pos`.
+pub fn Frame.line_at(f: Frame, o: guides.Orientation, pos: f32) -> f32 {
+    match o {
+        .Horizontal => f.page.top + pos * f.zoom
+        .Vertical => f.page.left + pos * f.zoom
+    }
+}
+
+/// Text bounds in the view, a point larger so outlines don't touch the glyphs.
+pub fn Frame.around(f: Frame, b: guides.Bounds) -> geom.Rect {
+    b.rect.scaled(f.zoom).translated(geom.pt(f.page.left, f.page.top)).grown(1.0)
+}
+
+/// The coordinate of `p` that a line of orientation `o` fixes.
+pub fn across(p: geom.Point, o: guides.Orientation) -> f32 {
+    match o {
+        .Horizontal => p.y
+        .Vertical => p.x
+    }
+}
+
+/// Bounds of a text object in display points (`m` maps page points to display points).
+pub fn item_bounds(m: geom.Affine, item: document.TextItem) -> guides.Bounds {
+    let q = item.quad
+    guides.Bounds {
+        rect: geom.around([m.apply(q[0]), m.apply(q[1]), m.apply(q[2]), m.apply(q[3])])
+        origin: m.apply(item.origin)
+    }
+}
+
+/// Height of the thumbnail list.
+pub fn State.thumbs_height(s: State) -> f32 { std.f32.max(s.window.h - TOOLBAR_HEIGHT - STATUS_HEIGHT, 0.0) }
+
+pub fn State.clamp_thumb_scroll(s: State, y: f32) -> f32 {
+    std.num.clamp(y, 0.0, std.f32.max(s.page_count().to_f32() * THUMB_ROW - s.thumbs_height(), 0.0))
+}
+
+/// The thumbnails on screen: the first one, and one past the last.
+pub fn State.visible_thumbs(s: State) -> (u64, u64) {
+    let y = s.clamp_thumb_scroll(s.thumb_scroll)
+    let first = (y / THUMB_ROW).floor().to_u64()
+    let end = ((y + s.thumbs_height()) / THUMB_ROW).ceil().to_u64()
+    (first, std.num.min(end, s.page_count()))
+}

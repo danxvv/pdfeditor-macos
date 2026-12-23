@@ -1,0 +1,217 @@
+namespace document
+
+/// What the document tests need: PDFium, and files.
+priv bundle Desk = { pdfium.Lib, std.sys.Fs }
+
+/// Two-page sample PDF in Helvetica.
+priv fn sample_pdf() -> Vec<u8> needs { Desk } fails { pdfium.Error } {
+    let d = pdfium.Doc.empty()
+    defer d.close()
+    let helvetica = d.standard_font("Helvetica")?
+    let first = d.add_page(595.0, 842.0)?
+    let hello = d.new_text("Hello World", helvetica, 24.0)?
+    hello.translate(72.0, 700.0)
+    first.append(hello)
+    let second = d.new_text("Second line", helvetica, 12.0)?
+    second.translate(72.0, 650.0)
+    first.append(second)
+    first.regenerate()?
+    first.close()
+    let last = d.add_page(595.0, 842.0)?
+    let two = d.new_text("Page two text", helvetica, 14.0)?
+    two.translate(72.0, 700.0)
+    last.append(two)
+    last.regenerate()?
+    last.close()
+    d.save()?
+}
+
+priv fn open_sample() -> EditorDoc needs { Desk } fails { pdfium.Error, OpenError } {
+    pdfium.init()
+    EditorDoc.open(sample_pdf()?, .None, .None)?
+}
+
+/// The texts on a page, joined with " | ".
+priv fn texts(mut d: EditorDoc, page: u64) -> str needs { Desk } fails { pdfium.Error } {
+    let out: Vec<str> = []
+    for item in d.text_items(page)? { out.push(item.text.clone()) }
+    std.text.join(out, " | ")
+}
+
+priv fn find(mut d: EditorDoc, page: u64, text: str) -> TextItem needs { Desk } fails { pdfium.Error } {
+    for item in move d.text_items(page)? {
+        if item.text == text { return item }
+    }
+    fail pdfium.Error { message: "'$text' is not in: ${texts(mut d, page)?}" }
+}
+
+/// An `Update` that only changes the text.
+priv fn retext(page: u64, index: u64, text: str, font: fonts.Spec) -> Op {
+    .Update(UpdateText { page, index, text: text.clone(), font })
+}
+
+priv fn bounds(i: TextItem) -> geom.Rect { geom.around(i.quad) }
+
+test "edit, undo, redo, save, reopen and render" {
+    provide { std.sys.Host, pdfium.sys.Pdfium, pdfium.sys.CHeap } {
+        let d = open_sample()?
+        assert d.page_count() == 2
+        assert texts(mut d, 0)? == "Hello World | Second line"
+        let hello = find(mut d, 0, "Hello World")?
+        assert (hello.size - 24.0).abs() < 0.1
+        assert (hello.origin.x - 72.0).abs() < 0.01 && (hello.origin.y - 700.0).abs() < 0.01
+        assert hello.font.name.contains("Helvetica")
+        assert hello.visible
+
+        // 1. Edit keeping the original font.
+        d.apply(retext(0, hello.index, "Hello PDF", fonts.ORIGINAL))?
+        assert texts(mut d, 0)? == "Hello PDF | Second line"
+        assert d.is_dirty()
+
+        // 2. Replace font, size and color; the place in the drawing order is preserved.
+        let item = find(mut d, 0, "Hello PDF")?
+        d.apply(.Update(UpdateText {
+            page: 0
+            index: item.index
+            text: "Times title"
+            font: fonts.Spec { family: .Times, bold: true }
+            size: .Some(30.0)
+            color: .Some([200, 0, 0, 255])
+        }))?
+        let title = find(mut d, 0, "Times title")?
+        assert title.index == item.index
+        assert title.font.name.contains("Times") && title.font.bold
+        assert (title.size - 30.0).abs() < 0.1
+        assert title.color == [200, 0, 0, 255]
+        assert (bounds(title).left - 72.0).abs() < 2.0
+
+        // 3. Unicode text goes through an embedded TrueType font.
+        let second = find(mut d, 0, "Second line")?
+        let russian = "Привет, señor"
+        let spec = fonts.resolve(fonts.Spec { family: .Helvetica }, russian, fonts.Installed.scan())
+        assert spec.family == .Arial
+        d.apply(retext(0, second.index, russian, spec))?
+        let embedded = find(mut d, 0, russian)?
+        assert embedded.font.embedded
+
+        // 4. Add multi-line text.
+        d.apply(.Add(AddText {
+            page: 0
+            x: 100.0
+            y: 400.0
+            text: "Line A\nLine B"
+            font: fonts.Spec { family: .Courier }
+            size: 10.0
+            color: [0, 0, 255, 255]
+        }))?
+        let a = find(mut d, 0, "Line A")?
+        let b = find(mut d, 0, "Line B")?
+        assert (a.origin.y - b.origin.y - 12.0).abs() < 0.1
+
+        // 5. Move, then delete.
+        d.apply(.Move(MoveObject { page: 0, index: a.index, dx: 50.0, dy: -20.0 }))?
+        let moved = find(mut d, 0, "Line A")?
+        assert (bounds(moved).left - bounds(a).left - 50.0).abs() < 0.5
+        assert (moved.origin.y - a.origin.y + 20.0).abs() < 0.5
+        d.apply(.Delete(DeleteObject { page: 0, index: b.index }))?
+        assert !texts(mut d, 0)?.contains("Line B")
+
+        // 6. Multi-line edit of an existing object, keeping its font.
+        let two = find(mut d, 1, "Page two text")?
+        d.apply(retext(1, two.index, "First\nSecond", fonts.ORIGINAL))?
+        assert texts(mut d, 1)? == "First | Second"
+
+        // 7. Undo everything, then redo everything.
+        let edits = d.edit_count()
+        assert edits == 7
+        let (rev, page_rev) = (d.rev(), d.page_rev(1))
+        for _ in 0..edits { d.undo()? }
+        // Undo must invalidate the caches.
+        assert d.rev() > rev && d.page_rev(1) > page_rev
+        assert texts(mut d, 0)? == "Hello World | Second line"
+        assert texts(mut d, 1)? == "Page two text"
+        assert !d.is_dirty() && !d.can_undo() && d.can_redo()
+        for _ in 0..edits { d.redo()? }
+        assert !d.can_redo()
+        assert texts(mut d, 1)? == "First | Second"
+
+        // 8. Save over an existing file, reopen, verify.
+        let dir = std.r#test.TempDir.with_prefix("pdf_editor")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "out.pdf")
+        std.sys.write_text(path, "old")?
+        d.save_to(path)?
+        assert !d.is_dirty()
+        assert d.file_name() == "out.pdf"
+        let back = EditorDoc.open(std.sys.Fs.read(path)?, .None, .Some(path.clone()))?
+        let page0 = texts(mut back, 0)?
+        assert page0.contains("Times title") && page0.contains(russian) && page0.contains("Line A")
+        assert !page0.contains("Line B")
+        assert texts(mut back, 1)? == "First | Second"
+        assert back.all_text()?.contains("Times title")
+        assert back.all_text()?.contains("----- Page 2 -----\nFirst")
+
+        // 9. Red title pixels are where the coordinate mapping says the title is.
+        let r = back.render(0, 1.5, 8192)?
+        assert r.rgba.len() == r.width * r.height * 4
+        let t = bounds(find(mut back, 0, "Times title")?)
+        let corner = r.to_pixels.apply(geom.pt(t.left, t.bottom))
+        let red: u64 = 0
+        for y in corner.y.to_u64()..corner.y.to_u64() + 40 {
+            for x in corner.x.to_u64()..corner.x.to_u64() + 200 {
+                let i = (y * r.width + x) * 4
+                if r.rgba[i] > 150 && r.rgba[i + 1] < 80 && r.rgba[i + 2] < 80 { red += 1 }
+            }
+        }
+        assert red > 50
+
+        back.close()
+        d.close()
+    }
+}
+
+test "a failed op leaves the document unchanged" {
+    provide { std.sys.Host, pdfium.sys.Pdfium, pdfium.sys.CHeap } {
+        let d = open_sample()?
+        let rev = d.rev()
+        // There is no object 99; the batch fails after its first op already ran.
+        let hello = find(mut d, 0, "Hello World")?
+        let batch: Vec<Op> = [
+            retext(0, hello.index, "Changed", fonts.ORIGINAL),
+            .Delete(DeleteObject { page: 0, index: 99 }),
+        ]
+        let why = try { d.apply(.Batch(batch))?; "" } catch { pdfium.Error { message } => message }
+        assert why.contains("object 99")
+        assert texts(mut d, 0)? == "Hello World | Second line"
+        assert d.edit_count() == 0 && d.rev() == rev && !d.is_dirty()
+        d.close()
+    }
+}
+
+test "empty lines and empty text" {
+    provide { std.sys.Host, pdfium.sys.Pdfium, pdfium.sys.CHeap } {
+        let d = open_sample()?
+        let two = find(mut d, 1, "Page two text")?
+        d.apply(retext(1, two.index, "First\n\nThird", fonts.Spec { family: .Times }))?
+        assert texts(mut d, 1)? == "First | Third"
+        let (first, third) = (find(mut d, 1, "First")?, find(mut d, 1, "Third")?)
+        assert (first.origin.y - third.origin.y - 2.0 * 14.0 * LINE_GAP).abs() < 0.1
+        // In place, with nothing left on the object's own line.
+        d.apply(retext(1, first.index, "\nBelow", fonts.ORIGINAL))?
+        assert texts(mut d, 1)? == "Below | Third"
+        let below = find(mut d, 1, "Below")?
+        assert below.font.name.contains("Times")
+        assert (first.origin.y - below.origin.y - 14.0 * LINE_GAP).abs() < 0.1
+        d.close()
+        assert split_lines("a\r\nb\nc").len() == 3
+        assert split_lines("").len() == 1
+    }
+}
+
+test "files that can't be opened say why" {
+    provide { std.sys.Host, pdfium.sys.Pdfium, pdfium.sys.CHeap } {
+        pdfium.init()
+        let why = try { EditorDoc.open(std.bytes.of_str("not a pdf"), .None, .None)?.close(); "" } catch { e => "$e" }
+        assert why.contains("not a valid PDF")
+    }
+}

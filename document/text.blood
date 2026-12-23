@@ -1,0 +1,86 @@
+namespace document
+
+/// A text object found on a page.
+pub struct TextItem {
+    /// Index of the object in the page's object list.
+    pub index: u64
+    pub text: str
+    /// Corners of the bounding box, in page points.
+    pub quad: [geom.Point; 4]
+    /// Start of the first baseline (the text matrix origin), in page points.
+    pub origin: geom.Point
+    pub font: fonts.Original
+    /// Visual font size in points.
+    pub size: f32
+    pub color: [u8; 4]
+    pub visible: bool
+}
+
+/// Characters seen with each font name, gathered the first time each page is read (so from
+/// the page as it was opened, before any edits). The font code uses this to decide whether a
+/// subset font can draw new text.
+pub struct GlyphIndex {
+    by_font: Map<str, fonts.Glyphs>
+    scanned: Set<u64>
+}
+
+/// All non-empty text objects on `page`, recording glyphs on the first visit.
+pub fn read_items(page: pdfium.Page, page_index: u64, mut glyphs: GlyphIndex) -> Vec<TextItem> needs { pdfium.Lib } fails { pdfium.Error } {
+    let page_text = page.text()?
+    defer page_text.close()
+    let first_visit = glyphs.scanned.insert(page_index)
+    let items: Vec<TextItem> = []
+    for index in 0..page.object_count() {
+        let o = page.object(index)?
+        if !o.is_text() { continue }
+        let text = clean_text(o.text(page_text))
+        let name = o.font().name()
+        if first_visit {
+            let at = glyphs.by_font.ensure(name.clone(), fonts.Glyphs.new())
+            glyphs.by_font.with_value_mut(at, { mut g => g.add(text) })
+        }
+        if text.trim().is_empty() { continue }
+        let .Some(q) = o.quad() else { continue }
+        let quad = [geom.pt(q.x1, q.y1), geom.pt(q.x2, q.y2), geom.pt(q.x3, q.y3), geom.pt(q.x4, q.y4)]
+        let size = o.font_size()
+        let origin = quad[0]
+        if o.matrix() is .Some(m) {
+            size *= vertical_scale(m)
+            origin = geom.pt(m.e, m.f)
+        }
+        let mode = o.render_mode()
+        items.push(TextItem {
+            index, text, quad, origin, size
+            font: describe_font(o.font(), name)
+            color: o.fill() ?? [0, 0, 0, 255]
+            // Modes 3 (invisible) and 7 (clip only) draw nothing.
+            visible: mode != 3 && mode != 7
+        })
+    }
+    items
+}
+
+/// The style of a font, from its flags and, since many PDFs leave those unset, its name.
+priv fn describe_font(font: pdfium.Font, name: str) -> fonts.Original needs { pdfium.Lib } {
+    let t = font.traits()
+    let lower = std.text.ascii_lower_str(name)
+    let bold_words: Vec<str> = ["bold", "black", "heavy", "demi"]
+    fonts.Original {
+        name: name.clone()
+        embedded: t.embedded
+        bold: t.bold || bold_words.any({ w => lower.contains(w) })
+        italic: t.italic || lower.contains("italic") || lower.contains("oblique")
+        serif: t.serif
+        mono: t.mono
+    }
+}
+
+pub fn read_text(page: pdfium.Page) -> str needs { pdfium.Lib } fails { pdfium.Error } {
+    let t = page.text()?
+    defer t.close()
+    clean_text(t.all())
+}
+
+/// Embedded TrueType fonts often map the space glyph to U+00A0 in their ToUnicode table, so
+/// extracted text would contain non-breaking spaces where the user typed spaces.
+priv fn clean_text(text: str) -> str { text.replace("\u{a0}", " ") }

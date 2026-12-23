@@ -1,0 +1,207 @@
+namespace app
+
+/// One line of a menu.
+pub enum Entry {
+    Item { label: str, on: bool, enabled: bool, msg: Msg }
+    Title { text: str }
+    Line
+}
+
+priv const MENU_WIDTH: f32 = 236.0
+priv const ROW: f32 = 26.0
+priv const SMALL_ROW: f32 = 9.0
+priv const MENU_PAD: f32 = 6.0
+
+/// Ready-made text colors.
+priv const SWATCHES: [u32; 20] = [
+    0x000000, 0x404040, 0x808080, 0xbfbfbf, 0xffffff
+    0xc00000, 0xff0000, 0xff7f00, 0xffc000, 0xffe600
+    0x006100, 0x00a650, 0x92d050, 0x007a87, 0x00b0f0
+    0x002060, 0x0563c1, 0x4f8cff, 0x7030a0, 0xd6249f
+]
+priv const PER_LINE: u64 = 5
+priv const SWATCH: f32 = 34.0
+
+priv fn entry(label: str, on: bool, move msg: Msg, enabled: bool = true) -> Entry { .Item { label: label.clone(), on, enabled, msg } }
+
+/// What's in a menu. (The color picker has its own layout.)
+pub fn menu(s: State, kind: PopupKind) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    let g = s.guides
+    match kind {
+        .Zoom => {
+            for m in [(ZoomMode.Auto, "Automatic"), (ZoomMode.FitWidth, "Fit width"), (ZoomMode.FitPage, "Fit page")] {
+                out.push(entry(m.1, s.zoom.mode == m.0, .View(.Fit(m.0))))
+            }
+            out.push(.Line)
+            for z in ZOOM_STEPS {
+                out.push(entry(percent(z), s.zoom.mode == .Custom && (s.shown_zoom() - z).abs() < 0.005, .View(.ZoomTo(z))))
+            }
+        }
+        .Guides => {
+            out.push(entry("Rulers", g.show_rulers, .Guide(.ToggleRulers)))
+            out.push(entry("Show guides", g.show, .Guide(.ToggleGuides)))
+            out.push(entry("Lock guides", g.lock, .Guide(.ToggleLock)))
+            out.push(.Line)
+            out.push(entry("Snap", g.snap.enabled, .Guide(.ToggleSnap)))
+            out.push(entry("Snap to guides", g.snap.guides, .Guide(.ToggleSnapGuides), g.snap.enabled))
+            out.push(entry("Snap to page edges and centre", g.snap.page, .Guide(.ToggleSnapPage), g.snap.enabled))
+            out.push(entry("Snap to other text", g.snap.objects, .Guide(.ToggleSnapObjects), g.snap.enabled))
+            out.push(.Line)
+            out.push(entry("Clear guides", false, .Guide(.Clear), !g.list.is_empty()))
+            out.push(entry("Guide settings…", false, .View(.ShowTab(.Guides))))
+        }
+        .Units => {
+            out.push(.Title("Ruler units"))
+            for u in guides.UNITS { out.push(entry(u.label(), g.unit == u, .Guide(.SetUnit(u)))) }
+            out.push(.Line)
+            out.push(entry(if g.show_rulers { "Hide rulers" } else { "Show rulers" }, false, .Guide(.ToggleRulers)))
+        }
+        .OneGuide(i) => {
+            if i < g.list.len() { out.push(.Title("${g.list[i].orientation.label()} guide at ${g.unit.format(g.list[i].pos)}")) }
+            out.push(entry("Delete guide", false, .Guide(.Remove(i))))
+            out.push(entry("Clear all guides", false, .Guide(.Clear)))
+        }
+        .Font => {
+            let current: fonts.Choice = if s.editor is .Some(e) { e.choice } else { .Pick(s.new_text.family) }
+            if s.editor is .Some(e) && !e.is_new() {
+                out.push(entry("Auto (keep original)", current == .Auto, .Edit(.PickFont(.Auto))))
+                out.push(entry("Original font (always)", current == .Pick(.Original), .Edit(.PickFont(.Pick(.Original)))))
+                out.push(.Line)
+            }
+            for f in fonts.PICKABLE {
+                if s.fonts.has(f) { out.push(entry(f.label(), current == .Pick(f), .Edit(.PickFont(.Pick(f))))) }
+            }
+        }
+        .Color => {}
+    }
+    out
+}
+
+/// The open menu, under what it hangs from and inside the window. Pressing anywhere else
+/// closes it.
+pub fn draw_popup(s: State, mut v: ui.View<Msg>, p: Popup) {
+    let entries = menu(s, p.kind)
+    let height = 2.0 * MENU_PAD
+    let width = MENU_WIDTH
+    for e in entries { height += if e is .Line { SMALL_ROW } else { ROW } }
+    if p.kind == .Color {
+        width = PER_LINE.to_f32() * SWATCH + 2.0 * MENU_PAD
+        height += (SWATCHES.len() / PER_LINE).to_f32() * SWATCH
+    }
+    let x = std.f32.max(std.f32.min(p.from.left, s.window.w - width - 8.0), 8.0)
+    let y = std.f32.max(std.f32.min(p.from.bottom + 4.0, s.window.h - height - 8.0), 8.0)
+    v.stack("popup", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: true }) }) { mut v =>
+        v.rect("backdrop", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.clear()) }) })
+        v.on_input({ move e =>
+            match e.kind {
+                .Down { .. } => .Send(.View(.ClosePopup))
+                _ => .Pass
+            }
+        })
+        v.col("layer", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 } }) { mut v =>
+            let look = v.style(ui.Style { bg: .Some(color(PANEL)), border_w: 1.0, border: .Some(color(BORDER)), radius: 8.0, pad: ui.Insets.all(MENU_PAD), shadow_blur: 18.0, shadow_dy: 6.0, shadow_alpha: 0.4 })
+            v.col("menu", ui.Box { w: .Fixed(width), h: .Fixed(height), style: look }) { mut v =>
+                if p.kind == .Color {
+                    draw_swatches(mut v)
+                    return
+                }
+                for i in 0..entries.len() { draw_entry(mut v, i, entries[i]) }
+            }
+        }
+    }
+}
+
+priv fn draw_entry(mut v: ui.View<Msg>, i: u64, e: Entry) {
+    match e {
+        .Line => {
+            v.row_ix(i, ui.Box { h: .Fixed(SMALL_ROW), align: .Center }) { mut v => line(mut v, "line") }
+        }
+        .Title(text) => {
+            v.row_ix(i, ui.Box { h: .Fixed(ROW), align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v => say(mut v, "title", text, 11.5, MUTED) }
+        }
+        .Item { label, on, enabled, msg } => {
+            v.stack_ix(i, ui.Box { h: .Fixed(ROW) }) { mut v =>
+                let style = ui.Style { font: font(12.5), color: .Some(color(TEXT, if enabled { 1.0 } else { 0.4 })), radius: 5.0, pad: ui.Insets { left: 26.0, top: 0.0, right: 8.0, bottom: 0.0 }, bg: .Some(ui.Color.clear()) }
+                if enabled {
+                    style.hover_bg = .Some(color(ACCENT, 0.55))
+                    v.button_box("action", label, .Fill, .Fill, v.style(style), msg.clone())
+                } else {
+                    v.row("off", ui.Box { h: .Fill, align: .Center, style: v.style(style) }) { mut v => v.label(label) }
+                }
+                if on {
+                    v.row("mark", ui.Box { h: .Fill, align: .Center, pad: ui.Insets.xy(7.0, 0.0) }) { mut v =>
+                        v.decorative()
+                        v.system_symbol("icon", "checkmark", 12.0, 10.0, ui.FACE_SEMIBOLD, .Color(color(TEXT)))
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_swatches(mut v: ui.View<Msg>) {
+    for row in 0..SWATCHES.len() / PER_LINE {
+        v.row_ix(row, ui.Box { h: .Fixed(SWATCH) }) { mut v =>
+            for i in 0..PER_LINE {
+                let rgb = SWATCHES[row * PER_LINE + i]
+                let picked: [u8; 4] = [(rgb >> 16).to_u8(), ((rgb >> 8) & 255).to_u8(), (rgb & 255).to_u8(), 255]
+                v.col_ix(i, ui.Box { w: .Fixed(SWATCH), h: .Fixed(SWATCH), pad: ui.Insets.all(3.0) }) { mut v =>
+                    v.button_box("action", hex_color(picked), .Fill, .Fill, v.style(ui.Style { bg: .Some(color(rgb)), color: .Some(ui.Color.clear()), font: font(1.0), radius: 5.0, border_w: 1.0, border: .Some(color(BORDER)) }), .Edit(.PickColor(picked)))
+                }
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------- Find & Replace
+
+priv const FIND_WIDTH: f32 = 340.0
+/// Results listed at once; stepping through reaches the others.
+priv const MAX_LISTED: u64 = 200
+
+pub fn draw_find(s: State, mut v: ui.View<Msg>) {
+    let view = s.viewer_rect()
+    let f = s.find
+    let n = f.results.len()
+    let x = std.f32.max(view.right - FIND_WIDTH - 16.0, 8.0)
+    v.col("find", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: x, top: view.top + 28.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        let look = v.style(ui.Style { bg: .Some(color(PANEL)), border_w: 1.0, border: .Some(color(BORDER)), radius: 8.0, shadow_blur: 18.0, shadow_dy: 6.0, shadow_alpha: 0.4, overlay: true, blocks_input: true })
+        v.col("panel", ui.Box { w: .Fixed(FIND_WIDTH), gap: 8.0, pad: ui.Insets.all(14.0), style: look }) { mut v =>
+            v.row("title", ui.Box { align: .Center }) { mut v =>
+                say(mut v, "text", "Find & Replace", 14.0, TEXT, true)
+                v.spacer("gap", .Fill, .Fixed(1.0))
+                button(mut v, "close", "xmark", "Close", Look { compact: true, height: 24.0 }, .Find(.Close))
+            }
+            form_row(mut v, "Find", { mut v =>
+                text_field(mut v, "query", "Find", f.query, .Fill, { move t => .Find(.Query(t)) })
+                v.on_key(.Enter, ui.Mods {}, .Find(.Run))
+            })
+            form_row(mut v, "With", { mut v => text_field(mut v, "with", "Replace with", f.replacement, .Fill, { move t => .Find(.Replacement(t)) }) })
+            check(mut v, "case", "Match case", f.match_case, .Find(.ToggleCase))
+            v.row("buttons", ui.Box { gap: 6.0 }) { mut v =>
+                let h: f32 = 26.0
+                button(mut v, "run", "", "Find all", Look { height: h, enabled: !f.query.is_empty() }, .Find(.Run))
+                button(mut v, "previous", "chevron.left", "Prev", Look { height: h, enabled: n > 0 }, .Find(.Previous))
+                button(mut v, "next", "chevron.right", "Next", Look { height: h, enabled: n > 0 }, .Find(.Next))
+                button(mut v, "all", "", "Replace all", Look { height: h, tone: .Accent, enabled: !f.query.is_empty() }, .Find(.ReplaceAll))
+            }
+            if n > 0 {
+                if s.doc is .Some(d) && f.searched_rev is .Some(rev) && rev != d.rev() {
+                    say(mut v, "stale", "The document changed; run the search again.", 11.5, WARN)
+                }
+                say(mut v, "count", "$n match(es)${if f.current is .Some(c) { " · showing ${c + 1}" } else { "" }}", 12.0, MUTED)
+                v.scroll("results", ui.Box { h: .Fixed(std.f32.min(std.num.min(n, MAX_LISTED).to_f32() * 24.0, 220.0)) }) { mut v =>
+                    for i in 0..std.num.min(n, MAX_LISTED) {
+                        let on = f.current is .Some(c) && c == i
+                        v.stack_ix(i, ui.Box { h: .Fixed(24.0) }) { mut v =>
+                            let style = v.style(ui.Style { font: font(12.0), color: .Some(color(TEXT)), radius: 4.0, pad: ui.Insets.xy(6.0, 0.0), bg: .Some(if on { color(ACCENT, 0.5) } else { ui.Color.clear() }), hover_bg: .Some(color(ACCENT, 0.3)) })
+                            v.button_box("action", "p.${f.results[i].page + 1}  ${ellipsize(f.results[i].text, 40)}", .Fill, .Fill, style, .Find(.Go(i)))
+                        }
+                    }
+                }
+            }
+            say(mut v, "note", "Searches within individual text runs of the PDF.", 11.5, MUTED)
+        }
+    }
+}

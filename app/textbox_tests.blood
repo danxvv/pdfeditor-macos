@@ -1,0 +1,67 @@
+namespace app
+
+priv const PLAIN: ui.Mods = ui.Mods {}
+priv const SHIFT: ui.Mods = ui.Mods { shift: true }
+priv const OPT: ui.Mods = ui.Mods { opt: true }
+priv const CMD: ui.Mods = ui.Mods { cmd: true }
+
+test "typing, deleting and accents" {
+    let b = TextBox.of("Peña")
+    b.insert("!")
+    assert b.text == "Peña!" && b.caret == 6
+    let _ = b.key(.Backspace, PLAIN)
+    let _ = b.key(.Left, PLAIN)
+    let _ = b.key(.Backspace, PLAIN)
+    assert b.text == "Pea" && b.caret == 2
+    let _ = b.key(.Delete, PLAIN)
+    assert b.text == "Pe"
+    assert !b.key(.Tab, PLAIN)
+}
+
+test "selections are replaced and extended" {
+    let b = TextBox.of("Hello World")
+    let _ = b.key(.Left, ui.Mods { shift: true, opt: true })
+    assert b.selected() == "World"
+    b.insert("PDF")
+    assert b.text == "Hello PDF" && b.caret == 9 && b.anchor == 9
+    b.select_word(2)
+    assert b.selected() == "Hello"
+    let _ = b.key(.Right, PLAIN)
+    assert b.caret == 5 && b.anchor == 5
+    b.select_all()
+    let _ = b.key(.Backspace, PLAIN)
+    assert b.text == "" && b.caret == 0
+}
+
+test "the caret moves between lines, words and line ends" {
+    let b = TextBox.of("uno dos\nñu\ntres")
+    let _ = b.key(.Up, PLAIN)
+    assert b.caret == 11 // the end of the shorter line "ñu"
+    let _ = b.key(.Up, PLAIN)
+    assert b.caret == 2
+    let _ = b.key(.Right, OPT)
+    assert b.caret == 3
+    let _ = b.key(.Right, CMD)
+    assert b.caret == 7
+    let _ = b.key(.Down, CMD)
+    assert b.caret == b.text.len()
+    let _ = b.key(.Home, SHIFT)
+    assert b.selected() == "tres"
+}
+
+test "typing is undone a run at a time" {
+    let b = TextBox.of("A")
+    for c in ["b", "é", "c"] { b.insert(c) }
+    let _ = b.key(.Backspace, PLAIN)
+    assert b.text == "Abé"
+    b.undo()
+    assert b.text == "Abéc"
+    b.undo()
+    assert b.text == "A" && b.caret == 1
+    b.undo()
+    b.redo()
+    assert b.text == "Abéc"
+    b.insert("!")
+    b.redo()
+    assert b.text == "Abéc!"
+}

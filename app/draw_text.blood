@@ -1,0 +1,163 @@
+namespace app
+
+// Drawing a `TextBox`, and finding the caret position under the pointer.
+
+/// One line on screen: bytes `from..to` of the text.
+struct TextLine {
+    from: u64
+    to: u64
+    /// Byte offset and x position of every caret stop, in order.
+    stops: Vec<Stop>
+}
+
+@derive(Copy)
+struct Stop {
+    at: u64
+    x: f32
+}
+
+pub struct TextLayout {
+    lines: Vec<TextLine>
+    font: ui.Font
+    line_height: f32
+}
+
+/// Measure the text; with `max_width`, long lines wrap at spaces.
+pub fn layout_text(mut v: ui.View<Msg>, b: TextBox, f: ui.Font, line_height: f32, max_width: f32 = 0.0) -> TextLayout {
+    let lines: Vec<TextLine> = []
+    let text = b.text
+    let from: u64 = 0
+    loop {
+        let end = line_end(text, from)
+        let start = from
+        while max_width > 0.0 {
+            let stops = measure(mut v, text, start, end, f)
+            if stops[stops.len() - 1].x <= max_width { break }
+            // The last space that fits, or else the last character that fits.
+            let cut = end
+            let hard = end
+            for s in stops {
+                if s.at == start { continue }
+                if s.x > max_width { break }
+                hard = s.at
+                if text.byte(s.at - 1) == ' ' { cut = s.at }
+            }
+            if cut == end { cut = hard }
+            if cut == end || cut == start { break }
+            lines.push(TextLine { from: start, to: cut, stops: measure(mut v, text, start, cut, f) })
+            start = cut
+        }
+        lines.push(TextLine { from: start, to: end, stops: measure(mut v, text, start, end, f) })
+        if end >= text.len() { break }
+        from = end + 1
+    }
+    TextLayout { lines, font: f, line_height }
+}
+
+priv fn measure(mut v: ui.View<Msg>, text: str, from: u64, to: u64, f: ui.Font) -> Vec<Stop> {
+    let stops: Vec<Stop> = [Stop { at: from, x: 0.0 }]
+    let i = from
+    while i < to {
+        i += std.text.decode_char(text, i).len
+        stops.push(Stop { at: i, x: v.measure_text(text[from..i], f) })
+    }
+    stops
+}
+
+pub fn TextLayout.width(t: TextLayout) -> f32 {
+    let w: f32 = 0.0
+    for l in t.lines { w = std.f32.max(w, l.stops[l.stops.len() - 1].x) }
+    w
+}
+
+pub fn TextLayout.height(t: TextLayout) -> f32 { t.lines.len().to_f32() * t.line_height }
+
+/// The caret position closest to (x, y), relative to the text's top-left corner.
+pub fn TextLayout.offset_at(t: TextLayout, p: geom.Point) -> u64 {
+    let last = t.lines.len() - 1
+    let n = if p.y <= 0.0 { 0 } else { std.num.min((p.y / t.line_height).floor().to_u64(), last) }
+    let best = t.lines[n].stops[0]
+    for s in t.lines[n].stops {
+        if (s.x - p.x).abs() < (best.x - p.x).abs() { best = s }
+    }
+    best.at
+}
+
+/// Position of byte offset `at`: the top of the caret, relative to the text.
+pub fn TextLayout.place_of(t: TextLayout, at: u64) -> geom.Point {
+    for i in 0..t.lines.len() {
+        let l = t.lines[i]
+        // A wrapped line ends where the next one starts; the caret goes there.
+        let wraps = i + 1 < t.lines.len() && t.lines[i + 1].from == l.to
+        if at > l.to || (at == l.to && wraps) { continue }
+        for s in l.stops {
+            if s.at >= at { return geom.pt(s.x, i.to_f32() * t.line_height) }
+        }
+    }
+    geom.pt(0.0, 0.0)
+}
+
+/// Draw the text, its selection and the caret with the text's top-left corner at `at`.
+pub fn paint_text_box(mut v: ui.View<Msg>, b: TextBox, t: TextLayout, at: geom.Point, ink: ui.Color, hint: str) {
+    let selection = b.selection()
+    let caret = t.place_of(b.caret)
+    let drop = (t.line_height - t.font.size_pt * 1.22) / 2.0
+    for i in 0..t.lines.len() {
+        let l = t.lines[i]
+        let y = at.y + i.to_f32() * t.line_height
+        if selection.from < selection.to && selection.from <= l.to && selection.to >= l.from {
+            let x0: f32 = 0.0
+            let x1: f32 = 0.0
+            for s in l.stops {
+                if s.at <= selection.from { x0 = s.x }
+                if s.at <= selection.to { x1 = s.x }
+            }
+            // Show a selected line break as a sliver.
+            if selection.to > l.to { x1 += 4.0 }
+            fill(mut v, geom.rect(at.x + x0, y, at.x + x1, y + t.line_height), color(ACCENT, 0.35))
+        }
+        if b.composing.is_empty() || caret.y != i.to_f32() * t.line_height || b.caret < l.from {
+            write(mut v, b.text[l.from..l.to].clone(), at.x, y + drop, t.font, ink)
+        } else {
+            // Text that's still being composed goes at the caret, underlined.
+            let wide = v.measure_text(b.composing, t.font)
+            write(mut v, "${b.text[l.from..b.caret]}${b.composing}${b.text[b.caret..l.to]}", at.x, y + drop, t.font, ink)
+            fill(mut v, geom.rect(at.x + caret.x, y + t.line_height - 3.0, at.x + caret.x + wide, y + t.line_height - 1.5), ink)
+            caret.x += wide
+        }
+    }
+    if b.text.is_empty() && b.composing.is_empty() { write(mut v, hint, at.x + 2.0, at.y + drop, t.font, color(MUTED)) }
+    fill(mut v, geom.rect(at.x + caret.x - 0.5, at.y + caret.y + 2.0, at.x + caret.x + 1.0, at.y + caret.y + t.line_height - 2.0), ink)
+}
+
+/// What a key does in the open editor. `None` leaves it for the app's shortcuts.
+pub fn text_key(key: ui.KeyIn, mods: ui.Mods) -> Option<EditMsg> {
+    match key {
+        .Enter => .Some(if mods.shift || mods.opt { .Type("\n") } else { .Commit })
+        .Escape => .Some(.Escape)
+        .Left | .Right | .Up | .Down | .Home | .End | .Backspace | .Delete => .Some(.Key { key, mods })
+        .Char(ch) => {
+            if !mods.cmd || mods.ctrl { return .None }
+            if ch == 'a' { return .Some(.SelectAll) }
+            if ch == 'c' { return .Some(.Copy) }
+            if ch == 'x' { return .Some(.Cut) }
+            if ch == 'v' { return .Some(.Paste) }
+            if ch == 'z' { return .Some(if mods.shift { .RedoTyping } else { .UndoTyping }) }
+            .None
+        }
+        _ => .None
+    }
+}
+
+/// Input for a node showing the open editor's text at `at`. `None`: not for the text.
+pub fn text_input(e: ui.InputEvent, t: TextLayout, at: geom.Point, selecting: bool) -> Option<EditMsg> {
+    let p = geom.pt(e.x, e.y).sub(at)
+    match e.kind {
+        .Down { button: b, clicks } => if b == .Left { .Some(.Caret { at: t.offset_at(p), extend: e.mods.shift, clicks }) } else { .None }
+        .Move => if selecting { .Some(.Caret { at: t.offset_at(p), extend: true, clicks: 1 }) } else { .None }
+        .Key { key, .. } => text_key(key, e.mods)
+        .Text(text) => .Some(.Type(text.clone()))
+        .Composing { text, .. } => .Some(.Compose(text.clone()))
+        _ => .None
+    }
+}

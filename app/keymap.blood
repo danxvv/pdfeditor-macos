@@ -1,0 +1,64 @@
+namespace app
+
+// Keyboard shortcuts. Keys the open editor uses (see `text_key`) go to it first.
+
+/// When a shortcut is available.
+@derive(Copy, Eq, Show)
+pub enum When {
+    Always
+    /// A document is open.
+    Document
+    /// A document is open and no text is being typed.
+    NotTyping
+}
+
+pub struct Binding {
+    pub when: When
+    pub key: ui.KeyIn
+    pub mods: ui.Mods
+    pub msg: Msg
+}
+
+pub fn keymap() -> Vec<Binding> {
+    let cmd = ui.Mods { cmd: true }
+    let cmd_shift = ui.Mods { cmd: true, shift: true }
+    let plain = ui.Mods {}
+    [
+        Binding { when: .Always, key: .Char('o'), mods: cmd, msg: .File(.Open) }
+        Binding { when: .Document, key: .Char('s'), mods: cmd, msg: .File(.Save) }
+        Binding { when: .Document, key: .Char('s'), mods: cmd_shift, msg: .File(.SaveAs) }
+        Binding { when: .Document, key: .Char('f'), mods: cmd, msg: .Find(.Open) }
+        Binding { when: .Document, key: .Char('g'), mods: cmd, msg: .Find(.Next) }
+        Binding { when: .Document, key: .Char('g'), mods: cmd_shift, msg: .Find(.Previous) }
+        Binding { when: .Document, key: .Char('+'), mods: cmd, msg: .View(.ZoomIn) }
+        Binding { when: .Document, key: .Char('+'), mods: cmd_shift, msg: .View(.ZoomIn) }
+        Binding { when: .Document, key: .Char('='), mods: cmd, msg: .View(.ZoomIn) }
+        Binding { when: .Document, key: .Char('='), mods: cmd_shift, msg: .View(.ZoomIn) }
+        Binding { when: .Document, key: .Char('-'), mods: cmd, msg: .View(.ZoomOut) }
+        Binding { when: .Document, key: .Char('0'), mods: cmd, msg: .View(.ZoomTo(1.0)) }
+        Binding { when: .Document, key: .Char('r'), mods: cmd, msg: .Guide(.ToggleRulers) }
+        Binding { when: .Document, key: .Char(';'), mods: cmd, msg: .Guide(.ToggleGuides) }
+        Binding { when: .Document, key: .Escape, mods: plain, msg: .Edit(.Escape) }
+        Binding { when: .NotTyping, key: .Char('z'), mods: cmd, msg: .Edit(.Undo) }
+        Binding { when: .NotTyping, key: .Char('z'), mods: cmd_shift, msg: .Edit(.Redo) }
+        Binding { when: .NotTyping, key: .Char('y'), mods: cmd, msg: .Edit(.Redo) }
+        Binding { when: .NotTyping, key: .PageDown, mods: plain, msg: .View(.NextPage) }
+        Binding { when: .NotTyping, key: .PageUp, mods: plain, msg: .View(.PreviousPage) }
+        Binding { when: .NotTyping, key: .Home, mods: plain, msg: .View(.FirstPage) }
+        Binding { when: .NotTyping, key: .End, mods: plain, msg: .View(.LastPage) }
+    ]
+}
+
+pub fn When.allows(w: When, has_doc: bool, typing: bool) -> bool {
+    match w {
+        .Always => true
+        .Document => has_doc
+        .NotTyping => has_doc && !typing
+    }
+}
+
+pub fn bind_keys(s: State, mut v: ui.View<Msg>) {
+    for b in keymap() {
+        if b.when.allows(s.doc.is_some(), s.is_typing()) { v.key(b.key, b.mods, b.msg.clone()) }
+    }
+}

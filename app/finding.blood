@@ -1,0 +1,196 @@
+namespace app
+
+// Find & Replace. It works on individual text runs (`TextItem`s): a match can't span two
+// runs. Replace All is a single `Op.Batch`, so one undo reverts it.
+
+pub enum FindMsg {
+    Open
+    Close
+    Query { text: str }
+    Replacement { text: str }
+    ToggleCase
+    /// Search the whole document.
+    Run
+    Next
+    Previous
+    /// Show result number `n`.
+    Go { n: u64 }
+    ReplaceAll
+}
+
+/// A text run that contains the query.
+pub struct Hit {
+    pub page: u64
+    pub index: u64
+    pub text: str
+}
+
+pub struct FindState {
+    pub open: bool = false
+    pub query: str = ""
+    pub replacement: str = ""
+    pub match_case: bool = false
+    pub results: Vec<Hit> = []
+    pub current: Option<u64> = .None
+    /// Document revision the results are for.
+    pub searched_rev: Option<u64> = .None
+}
+
+/// Drop results that belong to the previous document; keep the query.
+pub fn FindState.forget_results(mut f: FindState) {
+    f.results = []
+    f.current = .None
+    f.searched_rev = .None
+}
+
+pub fn State.on_find(mut s: State, move m: FindMsg) needs { Desk } {
+    let n = s.find.results.len()
+    match move m {
+        .Open => {
+            if s.doc.is_none() { return }
+            s.find.open = true
+            s.focus = .Some(find_field_id())
+        }
+        .Close => { s.find.open = false }
+        .Query(text) => { s.find.query = text }
+        .Replacement(text) => { s.find.replacement = text }
+        .ToggleCase => { s.find.match_case = !s.find.match_case }
+        .Run => s.run_find()
+        .Next => {
+            if n > 0 { s.go_to_hit(if s.find.current is .Some(c) { (c + 1) % n } else { 0 }) }
+        }
+        .Previous => {
+            if n > 0 { s.go_to_hit(if s.find.current is .Some(c) { (c + n - 1) % n } else { 0 }) }
+        }
+        .Go(i) => s.go_to_hit(i)
+        .ReplaceAll => s.replace_all()
+    }
+}
+
+priv fn State.run_find(mut s: State) needs { Desk } {
+    let _ = s.commit_editor()
+    s.find.forget_results()
+    if s.find.query.is_empty() { return }
+    let .Some(d) = s.doc.take() else { return }
+    s.find.results = search(mut d, s.find.query, s.find.match_case)
+    s.find.searched_rev = .Some(d.rev())
+    s.doc = .Some(move d)
+    if s.find.results.is_empty() { s.say(.Info, "No matches for “${s.find.query}”") } else { s.go_to_hit(0) }
+}
+
+priv fn State.go_to_hit(mut s: State, n: u64) needs { Desk } {
+    if n >= s.find.results.len() { return }
+    s.find.current = .Some(n)
+    let (page, index) = (s.find.results[n].page, s.find.results[n].index)
+    s.go_to(page)
+    s.scroll_to = .Some((page, index))
+}
+
+priv fn State.replace_all(mut s: State) needs { Desk } {
+    let _ = s.commit_editor()
+    let query = s.find.query.clone()
+    if query.is_empty() { return }
+    let .Some(d) = s.doc.take() else { return }
+    let plan = plan_replace(mut d, query, s.find.replacement, s.find.match_case, s.fonts)
+    s.doc = .Some(move d)
+    s.find.forget_results()
+    if plan.ops.is_empty() {
+        s.say(.Info, "No matches for “$query”")
+        return
+    }
+    let done = "Replaced ${plan.count} occurrence(s)"
+    if plan.substituted > 0 { done.push("; ${plan.substituted} text run(s) needed a substitute font") }
+    let _ = s.apply_saying(.Batch(plan.ops), if plan.substituted > 0 { .Warn } else { .Ok }, done)
+}
+
+// ------------------------------------------------------------------- searching
+
+/// Every text run in the document that contains `query`.
+pub fn search(mut d: document.EditorDoc, query: str, case: bool) -> Vec<Hit> needs { pdfium.Lib } {
+    let hits: Vec<Hit> = []
+    for page in 0..d.page_count() {
+        for item in d.text_items(page) ?? [] {
+            if count_matches(item.text, query, case) > 0 {
+                hits.push(Hit { page, index: item.index, text: item.text.clone() })
+            }
+        }
+    }
+    hits
+}
+
+/// The edits Replace All makes.
+pub struct ReplacePlan {
+    /// One update per changed text run.
+    pub ops: Vec<document.Op> = []
+    /// Occurrences replaced.
+    pub count: u64 = 0
+    /// Runs whose original font lacked glyphs for the new text.
+    pub substituted: u64 = 0
+}
+
+priv fn plan_replace(mut d: document.EditorDoc, query: str, replacement: str, case: bool, installed: fonts.Installed) -> ReplacePlan needs { pdfium.Lib } {
+    let plan = ReplacePlan {}
+    for page in 0..d.page_count() {
+        for item in d.text_items(page) ?? [] {
+            let (text, n) = replace_matches(item.text, query, replacement, case)
+            if n == 0 || text == item.text { continue }
+            plan.count += n
+            let auto: fonts.Choice = .Auto
+            let font = auto.for_existing(item.font, text, d.glyphs_for(item.font.name), false, false, installed)
+            if font.note.is_some() { plan.substituted += 1 }
+            plan.ops.push(.Update(document.UpdateText { page, index: item.index, text, font: font.spec }))
+        }
+    }
+    plan
+}
+
+/// Length in bytes of `needle` at position `at` of `hay`, if it is there.
+priv fn match_at(hay: str, at: u64, needle: str, case: bool) -> Option<u64> {
+    let i = at
+    for wanted in needle.chars() {
+        if i >= hay.len() { return .None }
+        let next = std.text.decode_char(hay, i)
+        let equal = next.c == wanted || (!case && std.text.lower_char(next.c) == std.text.lower_char(wanted))
+        if !equal { return .None }
+        i += next.len
+    }
+    .Some(i - at)
+}
+
+/// `hay` with every match replaced, and how many there were.
+pub fn replace_matches(hay: str, needle: str, replacement: str, case: bool) -> (str, u64) {
+    let out = ""
+    let i: u64 = 0
+    let count: u64 = 0
+    while i < hay.len() {
+        if match_at(hay, i, needle, case) is .Some(len) && len > 0 {
+            out.push(replacement)
+            i += len
+            count += 1
+        } else {
+            let end = i + std.text.decode_char(hay, i).len
+            out.push(hay[i..end])
+            i = end
+        }
+    }
+    (out, count)
+}
+
+pub fn count_matches(hay: str, needle: str, case: bool) -> u64 {
+    let (_, n) = replace_matches(hay, needle, "", case)
+    n
+}
+
+/// `s` trimmed, and cut after `max` characters.
+pub fn ellipsize(s: str, max: u64) -> str {
+    let t = s.trim()
+    if t.char_count() <= max { return t }
+    let out = ""
+    let left = max
+    for c in t.chars() {
+        if left == 0 { break }
+        std.text.push_char(mut out, c)
+        left -= 1
+    }
+    "$out…"
+}

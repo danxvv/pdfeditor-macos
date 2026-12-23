@@ -1,0 +1,170 @@
+namespace app
+
+/// New text is placed by its top-left corner; its first baseline sits about this many font
+/// sizes lower.
+pub const ASCENT: f32 = 0.8
+pub const MIN_TEXT_SIZE: f32 = 2.0
+pub const MAX_TEXT_SIZE: f32 = 300.0
+
+pub enum Target {
+    Existing { item: document.TextItem }
+    /// New text with its top-left corner at `at`, in page points.
+    New { at: geom.Point }
+}
+
+/// An edit in progress, shown both on the page and in the Properties tab.
+pub struct Editor {
+    pub page: u64
+    pub target: Target
+    pub text: TextBox
+    original_text: str
+    pub choice: fonts.Choice
+    pub bold: bool
+    pub italic: bool
+    pub size: f32
+    original_size: f32
+    pub color: [u8; 4]
+    original_color: [u8; 4]
+}
+
+/// Font, style, size and color for the next new text; remembered from the last one added.
+@derive(Copy)
+pub struct NewText {
+    pub family: fonts.Family = .Helvetica
+    pub bold: bool = false
+    pub italic: bool = false
+    pub size: f32 = 12.0
+    pub color: [u8; 4] = [0, 0, 0, 255]
+}
+
+/// A document change, with a note for the status line when it needs explaining.
+pub struct Change {
+    pub op: document.Op
+    pub note: Option<str>
+}
+
+pub fn Editor.existing(page: u64, move item: document.TextItem) -> Editor {
+    let text = normalize(item.text)
+    let size = round1(item.size)
+    let color = [item.color[0], item.color[1], item.color[2], 255]
+    Editor {
+        page
+        text: TextBox.of(text)
+        original_text: text
+        choice: .Auto
+        bold: item.font.bold
+        italic: item.font.italic
+        size
+        original_size: size
+        color
+        original_color: color
+        target: .Existing(item)
+    }
+}
+
+pub fn Editor.new_text(page: u64, at: geom.Point, d: NewText) -> Editor {
+    Editor {
+        page
+        text: TextBox {}
+        original_text: ""
+        choice: .Pick(d.family)
+        bold: d.bold
+        italic: d.italic
+        size: d.size
+        original_size: d.size
+        color: d.color
+        original_color: d.color
+        target: .New(at)
+    }
+}
+
+pub fn Editor.is_new(e: Editor) -> bool { e.target is .New(_) }
+
+/// The object index of the text being edited, unless it's new text.
+pub fn Editor.existing_index(e: Editor) -> Option<u64> { if e.target is .Existing(item) { .Some(item.index) } else { .None } }
+
+pub fn Editor.is_modified(e: Editor) -> bool {
+    if e.is_new() { return !e.text.text.trim().is_empty() }
+    let same_font = e.choice == .Auto || e.choice == .Pick(.Original)
+    normalize(e.text.text) != e.original_text || e.size_changed() || e.color != e.original_color || !same_font
+}
+
+priv fn Editor.size_changed(e: Editor) -> bool { (e.size - e.original_size).abs() > 0.05 }
+
+/// The change that applying this editor makes, if any. `seen` holds the characters seen with
+/// the original font of an existing object.
+pub fn Editor.change(e: Editor, seen: fonts.Glyphs, installed: fonts.Installed) -> Option<Change> {
+    let text = normalize(e.text.text)
+    let blank = text.trim().is_empty()
+    match e.target {
+        .Existing(item) => {
+            if !e.is_modified() { return .None }
+            if blank {
+                let gone = document.DeleteObject { page: e.page, index: item.index }
+                return .Some(Change { op: .Delete(gone), note: .Some("Text removed") })
+            }
+            let font = e.choice.for_existing(item.font, text, seen, e.bold, e.italic, installed)
+            let size: Option<f32> = if e.size_changed() { .Some(e.size) } else { .None }
+            let color: Option<[u8; 4]> = if e.color != e.original_color { .Some(e.color) } else { .None }
+            let edit = document.UpdateText { page: e.page, index: item.index, text, font: font.spec, size, color }
+            .Some(Change { op: .Update(edit), note: commit_note(font.note) })
+        }
+        .New(at) => {
+            if blank { return .None }
+            let font = e.choice.for_new(text, e.bold, e.italic, installed)
+            let added = document.AddText { page: e.page, x: at.x, y: at.y - e.size * ASCENT, text, font: font.spec, size: e.size, color: e.color }
+            .Some(Change { op: .Add(added), note: commit_note(font.note) })
+        }
+    }
+}
+
+pub fn Editor.as_new_text(e: Editor) -> NewText {
+    NewText { family: e.choice.new_text_family(), bold: e.bold, italic: e.italic, size: e.size, color: e.color }
+}
+
+/// Status line text after applying an edit whose font needed a note.
+priv fn commit_note(note: Option<fonts.Note>) -> Option<str> {
+    let .Some(n) = note else { return .None }
+    .Some(match n {
+        .Substituted(s) => "The original font has no glyphs for some characters; used ${s.label()}"
+        .MayLackGlyphs => "Kept the original font; some characters may not display"
+        .UnicodeFont(s) => "Used ${s.label()} for special characters"
+    })
+}
+
+/// Unix line ends, and none at the end.
+pub fn normalize(s: str) -> str {
+    let out = s.replace("\r\n", "\n")
+    let end = out.len()
+    while end > 0 && out.byte(end - 1) == '\n' { end -= 1 }
+    out[0..end].clone()
+}
+
+pub fn round1(v: f32) -> f32 { (v * 10.0).round() / 10.0 }
+
+// ---------------------------------------------------------------------- colors
+
+/// "#rrggbb".
+pub fn hex_color(c: [u8; 4]) -> str {
+    let digits = "0123456789abcdef"
+    let out = "#"
+    for i in 0..3 {
+        let (hi, lo) = ((c[i] / 16).to_u64(), (c[i] % 16).to_u64())
+        out.push(digits[hi..hi + 1])
+        out.push(digits[lo..lo + 1])
+    }
+    out
+}
+
+/// Reads "#rrggbb" or "rrggbb".
+pub fn parse_color(s: str) -> Option<[u8; 4]> {
+    let t = s.trim()
+    let digits = if t.starts_with("#") { t[1..t.len()].clone() } else { t }
+    if digits.len() != 6 { return .None }
+    let v: [u8; 6] = [0, 0, 0, 0, 0, 0]
+    for i in 0..6 {
+        let c = digits.byte(i)
+        v[i] = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { return .None }
+    }
+    .Some([v[0] * 16 + v[1], v[2] * 16 + v[3], v[4] * 16 + v[5], 255])
+}

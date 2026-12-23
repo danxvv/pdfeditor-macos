@@ -1,0 +1,69 @@
+/// Native macOS pieces the UI toolkit doesn't cover (see `shim.m`).
+namespace mac
+
+pub extern service Shim {
+    fn start() -> i32 = "pe_start"
+    fn next_event(mut out: [u8], mut out_len: u64, mut value: f64) -> i32 = "pe_next_event"
+    fn ask_save(title: [u8], text: [u8]) -> i32 = "pe_ask_save"
+    fn show_error(title: [u8], text: [u8]) = "pe_show_error"
+    fn ask_password(title: [u8], text: [u8], mut out: [u8]) -> i64 = "pe_ask_password"
+}
+
+/// Something that happened outside the toolkit's own events.
+@derive(Eq, Show)
+pub enum Event {
+    /// A file was dropped on the window, or opened from Finder.
+    Open { path: str }
+    /// Whether a file is being dragged over the window.
+    DragOver { inside: bool }
+    /// A trackpad pinch; multiply the zoom by `factor`.
+    Pinch { factor: f32 }
+}
+
+/// Start watching. The window must be open. Returns a file descriptor that becomes readable
+/// when `next_event` has something.
+pub fn watch() -> Option<i32> needs { Shim } {
+    let fd = Shim.start()
+    if fd < 0 { .None } else { .Some(fd) }
+}
+
+pub fn next_event() -> Option<Event> needs { Shim } {
+    let buf: Vec<u8> = Vec.filled(4096, 0)
+    let len: u64 = 0
+    let value: f64 = 0.0
+    match Shim.next_event(mut buf, mut len, mut value) {
+        1 => .Some(.Open(std.text.from_utf8_slice(buf[0..len]) ?? ""))
+        2 => .Some(.DragOver(true))
+        3 => .Some(.DragOver(false))
+        4 => .Some(.Pinch(1.0 + value.to_f32()))
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum SaveChoice { Save, Discard, Cancel }
+
+/// Ask whether to save changes to `name` before doing `what` ("closing").
+pub fn ask_save(name: str, what: str) -> SaveChoice needs { Shim } {
+    let title = std.bytes.of_str("Do you want to save the changes to “$name” before $what?")
+    let text = std.bytes.of_str("Your changes will be lost if you don’t save them.")
+    match Shim.ask_save(title, text) {
+        1 => .Save
+        2 => .Discard
+        _ => .Cancel
+    }
+}
+
+pub fn show_error(title: str, text: str) needs { Shim } {
+    Shim.show_error(std.bytes.of_str(title), std.bytes.of_str(text))
+}
+
+/// Ask for the password of `name`; `wrong` says the last one didn't work. `None` = cancelled.
+pub fn ask_password(name: str, wrong: bool) -> Option<str> needs { Shim } {
+    let title = std.bytes.of_str(if wrong { "Incorrect password, try again" } else { "Password required" })
+    let text = std.bytes.of_str("“$name” is protected.")
+    let buf: Vec<u8> = Vec.filled(1024, 0)
+    let len = Shim.ask_password(title, text, mut buf)
+    if len < 0 { return .None }
+    .Some(std.text.from_utf8_slice(buf[0..len.to_u64()]) ?? "")
+}

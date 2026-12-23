@@ -1,0 +1,217 @@
+namespace app
+
+pub enum FileMsg {
+    /// Ask for a file and open it.
+    Open
+    OpenPath { path: str }
+    Save
+    SaveAs
+    ExportText
+    /// The user wants to close the window or quit.
+    Close
+    /// A file is being dragged over the window (or not any more).
+    DragOver { inside: bool }
+
+    // Answers to tasks.
+    Picked { path: str }
+    SaveTo { path: str, next: Next }
+    ExportTo { path: str }
+    Confirmed { choice: mac.SaveChoice, next: Next }
+    /// `None`: cancelled.
+    Password { typed: Option<str> }
+}
+
+/// A protected file waiting for its password.
+pub struct LockedFile {
+    pub path: str
+    bytes: Vec<u8>
+}
+
+pub fn State.on_file(mut s: State, move m: FileMsg) needs { Desk } {
+    match move m {
+        .Open => s.unless_dirty("opening another file", .PickFile)
+        .OpenPath(path) => s.unless_dirty("opening another file", .OpenPath(path))
+        .Close => s.unless_dirty("closing", .Quit)
+        .Save => s.save(false, .Nothing)
+        .SaveAs => s.save(true, .Nothing)
+        .ExportText => {
+            if s.doc is .Some(d) {
+                s.tasks.push(.PickExportPath { folder: folder_of(d.path), name: "${stem_of(d.path)}.txt" })
+            }
+        }
+        .DragOver(inside) => { s.dropping = inside }
+        .Picked(path) => s.open_path(path)
+        .SaveTo { path, next } => {
+            if s.write_to(with_pdf_extension(path)) { s.proceed(move next) }
+        }
+        .ExportTo(path) => s.export_to(path)
+        .Confirmed { choice, next } => {
+            match choice {
+                .Save => s.save(false, move next)
+                .Discard => {
+                    s.editor = .None
+                    s.proceed(move next)
+                }
+                .Cancel => {}
+            }
+        }
+        .Password(typed) => {
+            if s.locked.take() is .Some(file) && typed is .Some(password) {
+                s.try_open(file.bytes, .Some(password), file.path)
+            }
+        }
+    }
+}
+
+// --------------------------------------------------------------------- opening
+
+pub fn State.open_path(mut s: State, path: str) needs { Desk } {
+    let bytes = std.sys.Fs.read(path) catch {
+        e => {
+            s.say(.Error, "Could not read $path: $e")
+            return
+        }
+    }
+    s.try_open(bytes, .None, path)
+}
+
+priv fn State.try_open(mut s: State, move bytes: Vec<u8>, move password: Option<str>, path: str) needs { Desk } {
+    let name = std.path.file_name(path) ?? path.clone()
+    let again = password.is_some()
+    let doc = document.EditorDoc.open(bytes.clone(), move password, .Some(path.clone())) catch {
+        document.OpenError.Other(message) => {
+            s.say(.Error, "Could not open $name: $message")
+            return
+        }
+        // Protected: keep the file until the password arrives.
+        document.OpenError.NeedsPassword | document.OpenError.WrongPassword => {
+            s.locked = .Some(LockedFile { path: path.clone(), bytes })
+            s.tasks.push(.AskPassword { name, wrong: again })
+            return
+        }
+    }
+    s.install(move doc)
+    s.say(.Ok, "Opened $name")
+}
+
+/// Free the document. Call it once, at the end.
+pub fn State.close_document(mut s: State) needs { pdfium.Lib } {
+    if s.doc.take() is .Some(d) { d.close() }
+}
+
+/// Make `doc` the open document and reset everything that belonged to the previous one.
+pub fn State.install(mut s: State, move doc: document.EditorDoc) needs { pdfium.Lib } {
+    if s.doc is .Some(old) { old.close() }
+    if s.image is .Some(old) { s.stale_images.push(old.image) }
+    for page in s.thumbs.keys() {
+        if s.thumbs.lookup(page) is .Some(t) { s.stale_images.push(t.image) }
+    }
+    s.sizes = []
+    for i in 0..doc.page_count() { s.sizes.push(doc.page_size(i)) }
+    s.doc = .Some(move doc)
+    s.page = 0
+    s.image = .None
+    s.thumbs = Map.new()
+    s.items = []
+    s.bounds = []
+    s.items_key = .None
+    s.page_text_key = .None
+    s.editor = .None
+    s.gesture = .None
+    s.popup = .None
+    s.draft = .None
+    s.guides.list = []
+    s.find.forget_results()
+    s.scroll = geom.Point {}
+    s.thumb_scroll = 0.0
+    s.scroll_to = .None
+    s.zoom = Zoom {}
+}
+
+// ------------------------------------------------------------- unsaved changes
+
+/// Go on with `next`, asking first when that would lose changes.
+priv fn State.unless_dirty(mut s: State, what: str, move next: Next) needs { Desk } {
+    if !s.is_dirty() {
+        s.proceed(move next)
+        return
+    }
+    let name = if s.doc is .Some(d) { d.file_name() } else { "" }
+    s.tasks.push(.ConfirmDiscard { name, what: what.clone(), next })
+}
+
+priv fn State.proceed(mut s: State, move next: Next) needs { Desk } {
+    match move next {
+        .Nothing => {}
+        .PickFile => {
+            let folder: Option<str> = if s.doc is .Some(d) { folder_of(d.path) } else { .None }
+            s.tasks.push(.PickFile(folder))
+        }
+        .OpenPath(path) => s.open_path(path)
+        .Quit => s.tasks.push(.Quit)
+    }
+}
+
+// ---------------------------------------------------------------------- saving
+
+/// Save, asking where if `as_copy` or if the document has no file yet; then do `next`.
+priv fn State.save(mut s: State, as_copy: bool, move next: Next) needs { Desk } {
+    s.commit_editor()
+    let .Some(d) = s.doc else { return }
+    if !as_copy && d.path is .Some(path) {
+        if s.write_to(path.clone()) { s.proceed(move next) }
+        return
+    }
+    s.tasks.push(.PickSavePath { folder: folder_of(d.path), name: "${stem_of(d.path)}-edited.pdf", next })
+}
+
+/// Returns true on success.
+priv fn State.write_to(mut s: State, path: str) -> bool needs { Desk } {
+    let .Some(d) = s.doc.take() else { return false }
+    let result = try { d.save_to(path)? }
+    s.doc = .Some(move d)
+    if result is .Err(e) {
+        s.tasks.push(.ShowError { title: "Save failed", text: e.message.clone() })
+        s.say(.Error, e.message)
+        return false
+    }
+    s.say(.Ok, "Saved $path")
+    true
+}
+
+priv fn State.export_to(mut s: State, path: str) needs { Desk } {
+    let .Some(d) = s.doc else { return }
+    let text = d.all_text() catch {
+        e => {
+            s.say(.Error, "Export failed: ${e.message}")
+            return
+        }
+    }
+    std.sys.write_text(path, text) catch {
+        e => {
+            s.say(.Error, "Export failed: $e")
+            return
+        }
+    }
+    s.say(.Ok, "Text exported to $path")
+}
+
+// ----------------------------------------------------------------------- paths
+
+priv fn folder_of(path: Option<str>) -> Option<str> {
+    let .Some(p) = path else { return .None }
+    let folder = std.path.parent(p) ?? ""
+    if folder.is_empty() { .None } else { .Some(folder) }
+}
+
+/// File name without folder and extension.
+pub fn stem_of(path: Option<str>) -> str {
+    let .Some(p) = path else { return "document" }
+    let name = std.path.file_name(p) ?? "document"
+    let ext = std.path.extension(name) ?? ""
+    if ext.is_empty() { name } else { name[0..name.len() - ext.len() - 1].clone() }
+}
+
+pub fn with_pdf_extension(path: str) -> str {
+    if (std.path.extension(path) ?? "").is_empty() { "$path.pdf" } else { path.clone() }
+}

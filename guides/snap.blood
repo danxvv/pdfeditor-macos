@@ -1,0 +1,188 @@
+namespace guides
+
+/// How close (in screen points) an edge must come to a target before it snaps.
+pub const SNAP_DISTANCE: f32 = 6.0
+
+@derive(Copy, Eq, Show)
+pub enum Orientation {
+    /// A horizontal line; its position is a y coordinate.
+    Horizontal
+    /// A vertical line; its position is an x coordinate.
+    Vertical
+}
+
+pub fn Orientation.label(o: Orientation) -> str {
+    match o {
+        .Horizontal => "Horizontal"
+        .Vertical => "Vertical"
+    }
+}
+
+/// The coordinate a line of this orientation fixes.
+pub fn Orientation.axis(o: Orientation) -> str {
+    match o {
+        .Horizontal => "Y"
+        .Vertical => "X"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Guide {
+    pub orientation: Orientation
+    /// Display points from the page's left edge (vertical) or top edge (horizontal).
+    pub pos: f32
+}
+
+@derive(Copy, Eq)
+pub struct SnapOptions {
+    pub enabled: bool = true
+    pub guides: bool = true
+    pub page: bool = true
+    pub objects: bool = true
+}
+
+/// Bounding box of a text object plus its baseline origin, in display points.
+@derive(Copy, Eq)
+pub struct Bounds {
+    pub rect: geom.Rect
+    pub origin: geom.Point
+}
+
+pub fn Bounds.point(p: geom.Point) -> Bounds { Bounds { rect: geom.rect(p.x, p.y, p.x, p.y), origin: p } }
+
+pub fn Bounds.translated(b: Bounds, d: geom.Point) -> Bounds {
+    Bounds { rect: b.rect.translated(d), origin: b.origin.add(d) }
+}
+
+/// Coordinates that can line up with a line of `o`: the two edges, the centre and the
+/// baseline origin.
+pub fn Bounds.positions(b: Bounds, o: Orientation) -> [f32; 4] {
+    let r = b.rect
+    match o {
+        .Vertical => [r.left, r.center().x, r.right, b.origin.x]
+        .Horizontal => [r.top, r.center().y, r.bottom, b.origin.y]
+    }
+}
+
+@derive(Copy, Eq)
+pub struct Span {
+    pub from: f32
+    pub to: f32
+}
+
+/// Extent along a line of `o`.
+pub fn Bounds.span(b: Bounds, o: Orientation) -> Span {
+    match o {
+        .Vertical => Span { from: b.rect.top, to: b.rect.bottom }
+        .Horizontal => Span { from: b.rect.left, to: b.rect.right }
+    }
+}
+
+@derive(Copy, Eq)
+pub enum TargetKind {
+    Guide { index: u64 }
+    Page
+    Object
+}
+
+/// A line that something can snap to.
+@derive(Copy)
+pub struct SnapTarget {
+    pub pos: f32
+    /// Extent along the line, used to draw alignment lines.
+    pub span: Span
+    pub kind: TargetKind
+}
+
+/// Feedback for a snap that happened: highlight a guide or draw an alignment line.
+@derive(Copy)
+pub struct SnapLine {
+    pub orientation: Orientation
+    pub pos: f32
+    pub span: Span
+    pub kind: TargetKind
+}
+
+/// Lines of `o` that things can snap to. Guides come first so they win ties. `page` is the
+/// page's width and height.
+pub fn targets(o: Orientation, opts: SnapOptions, guides: Vec<Guide>, page: geom.Point, objects: Vec<Bounds>) -> Vec<SnapTarget> {
+    let out: Vec<SnapTarget> = []
+    if opts.guides {
+        for i in 0..guides.len() {
+            if guides[i].orientation == o {
+                let span = Span { from: -std.f32.INFINITY, to: std.f32.INFINITY }
+                out.push(SnapTarget { pos: guides[i].pos, span, kind: .Guide(i) })
+            }
+        }
+    }
+    if opts.page {
+        let len = if o == .Vertical { page.x } else { page.y }
+        let other = if o == .Vertical { page.y } else { page.x }
+        let edges: [f32; 3] = [0.0, len / 2.0, len]
+        for i in 0..3 {
+            out.push(SnapTarget { pos: edges[i], span: Span { from: 0.0, to: other }, kind: .Page })
+        }
+    }
+    if opts.objects {
+        for b in objects {
+            let at = b.positions(o)
+            for i in 0..4 {
+                out.push(SnapTarget { pos: at[i], span: b.span(o), kind: .Object })
+            }
+        }
+    }
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub struct Snap {
+    /// What to add to the moving thing's position.
+    pub offset: f32
+    /// Where the target is.
+    pub pos: f32
+}
+
+/// The smallest correction that brings one of `moving` onto a target within `threshold`.
+/// Earlier targets win ties.
+pub fn snap(moving: [f32], targets: Vec<SnapTarget>, threshold: f32) -> Option<Snap> {
+    let best: Option<Snap> = .None
+    for t in targets {
+        for i in 0..moving.len() {
+            let offset = t.pos - moving[i]
+            let closer = if best is .Some(b) { offset.abs() < b.offset.abs() - 0.0001 } else { true }
+            if offset.abs() <= threshold && closer { best = .Some(Snap { offset, pos: t.pos }) }
+        }
+    }
+    best
+}
+
+/// Feedback lines for a snap at `pos`: every guide there, plus one alignment line covering
+/// all page/object targets there and the moved thing's own span.
+pub fn snap_lines(o: Orientation, pos: f32, targets: Vec<SnapTarget>, moving: Span, mut out: Vec<SnapLine>) {
+    let smart: Option<Span> = .None
+    for t in targets {
+        if (t.pos - pos).abs() >= 0.05 { continue }
+        if t.kind is .Guide(_) {
+            out.push(SnapLine { orientation: o, pos, span: t.span, kind: t.kind })
+        } else {
+            let s = smart ?? moving
+            smart = .Some(Span { from: std.f32.min(s.from, t.span.from), to: std.f32.max(s.to, t.span.to) })
+        }
+    }
+    if smart is .Some(span) { out.push(SnapLine { orientation: o, pos, span, kind: .Object }) }
+}
+
+/// Snap a moved object in both directions; `free_x` and `free_y` say which may change.
+/// Returns the correction to add to its movement and records feedback lines.
+pub fn snap_object(moved: Bounds, xs: Vec<SnapTarget>, ys: Vec<SnapTarget>, threshold: f32, free_x: bool,
+    free_y: bool, mut lines: Vec<SnapLine>) -> geom.Point {
+    let sx: Option<Snap> = if free_x { snap(moved.positions(.Vertical), xs, threshold) } else { .None }
+    let sy: Option<Snap> = if free_y { snap(moved.positions(.Horizontal), ys, threshold) } else { .None }
+    let d = geom.Point {}
+    if sx is .Some(s) { d.x = s.offset }
+    if sy is .Some(s) { d.y = s.offset }
+    let snapped = moved.translated(d)
+    if sx is .Some(s) { snap_lines(.Vertical, s.pos, xs, snapped.span(.Vertical), mut lines) }
+    if sy is .Some(s) { snap_lines(.Horizontal, s.pos, ys, snapped.span(.Horizontal), mut lines) }
+    d
+}

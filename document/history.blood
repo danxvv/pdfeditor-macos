@@ -1,0 +1,67 @@
+namespace document
+
+priv struct Entry<T> {
+    id: u64
+    item: T
+}
+
+/// A linear undo/redo log that also tracks which state was last saved. Every entry gets a
+/// unique id, so "is this the saved state?" survives undo and redo.
+pub struct History<T> {
+    done: Vec<Entry<T>>
+    undone: Vec<Entry<T>>
+    next_id: u64
+    /// Id of the last entry at save time (0: the unmodified file).
+    saved_id: u64
+}
+
+pub fn History.new<T>() -> History<T> { History { done: [], undone: [], next_id: 1, saved_id: 0 } }
+
+/// Record a new entry. This clears the redo stack.
+pub fn History.push<T>(mut h: History<T>, move item: T) {
+    h.done.push(Entry { id: h.next_id, item })
+    h.next_id += 1
+    h.undone.clear()
+}
+
+/// Move the latest entry onto the redo stack. False when there is none.
+pub fn History.undo<T>(mut h: History<T>) -> bool {
+    if h.done.is_empty() { return false }
+    h.undone.push(h.done.pop() ?? { return false })
+    true
+}
+
+/// Move the latest undone entry back. False when there is none.
+pub fn History.redo<T>(mut h: History<T>) -> bool {
+    if h.undone.is_empty() { return false }
+    h.done.push(h.undone.pop() ?? { return false })
+    true
+}
+
+/// The entry `redo` would bring back.
+pub fn History.peek_redo<T: std.Clone>(h: History<T>) -> Option<T> {
+    if h.undone.is_empty() { return .None }
+    .Some(h.undone[h.undone.len() - 1].item.clone())
+}
+
+/// How many entries are in effect.
+pub fn History.len<T>(h: History<T>) -> u64 { h.done.len() }
+
+/// The entries in effect, oldest first.
+pub fn History.applied<T: std.Clone>(h: History<T>) -> Vec<T> {
+    let out: Vec<T> = []
+    for e in h.done { out.push(e.item.clone()) }
+    out
+}
+
+pub fn History.can_undo<T>(h: History<T>) -> bool { !h.done.is_empty() }
+
+pub fn History.can_redo<T>(h: History<T>) -> bool { !h.undone.is_empty() }
+
+pub fn History.is_dirty<T>(h: History<T>) -> bool { h.last_id() != h.saved_id }
+
+pub fn History.mark_saved<T>(mut h: History<T>) { h.saved_id = h.last_id() }
+
+priv fn History.last_id<T>(h: History<T>) -> u64 {
+    if h.done.is_empty() { 0 } else { h.done[h.done.len() - 1].id }
+}

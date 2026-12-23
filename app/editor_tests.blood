@@ -1,0 +1,72 @@
+namespace app
+
+/// Every pickable font is installed.
+priv fn all_fonts() -> fonts.Installed {
+    let families: Vec<fonts.Family> = []
+    for i in 0..9 { families.push(fonts.PICKABLE[i]) }
+    fonts.Installed { families }
+}
+
+priv fn item(text: str) -> document.TextItem {
+    let o = geom.pt(0.0, 0.0)
+    document.TextItem {
+        index: 3
+        text: text.clone()
+        quad: [o, o, o, o]
+        origin: o
+        font: fonts.Original { name: "ABCDEF+Arial", embedded: true }
+        size: 11.96
+        color: [0, 0, 0, 255]
+        visible: true
+    }
+}
+
+test "normalize trims trailing newlines" {
+    assert normalize("a\r\nb\n\n") == "a\nb"
+    assert normalize("\n") == ""
+}
+
+test "the editor turns into the right op" {
+    let fonts_here = all_fonts()
+    let seen = fonts.Glyphs.of("Hello Wrd")
+
+    // Unchanged: nothing to do (the size is rounded for display but that's no change).
+    let ed = Editor.existing(0, item("Hello"))
+    assert ed.size == 12.0
+    assert !ed.is_modified() && ed.change(seen, fonts_here) is .None
+
+    // New text with glyphs the subset has: an in-place update with the original font.
+    ed.text = TextBox.of("Hello World\n")
+    let .Some(plain) = ed.change(seen, fonts_here) else { assert false; return }
+    let .Update(u) = plain.op else { assert false; return }
+    assert u.index == 3 && u.text == "Hello World" && u.font == fonts.ORIGINAL
+    assert u.size is .None && u.color is .None && plain.note is .None
+
+    // Glyphs the subset lacks: another font, and a note about it.
+    ed.text = TextBox.of("Quizá")
+    let .Some(other) = ed.change(seen, fonts_here) else { assert false; return }
+    let .Update(o) = other.op else { assert false; return }
+    assert o.font.family == .Helvetica && other.note.is_some()
+
+    // Clearing the text deletes the object.
+    ed.text = TextBox.of("  ")
+    let .Some(gone) = ed.change(seen, fonts_here) else { assert false; return }
+    let .Delete(d) = gone.op else { assert false; return }
+    assert d.index == 3
+
+    // New text: empty does nothing; otherwise it's added below the click point's top edge.
+    let fresh = Editor.new_text(1, geom.pt(100.0, 500.0), NewText {})
+    assert fresh.change(seen, fonts_here) is .None
+    fresh.text = TextBox.of("Hi")
+    let .Some(added) = fresh.change(seen, fonts_here) else { assert false; return }
+    let .Add(a) = added.op else { assert false; return }
+    assert a.page == 1 && a.x == 100.0 && a.y == 500.0 - 12.0 * ASCENT && a.font.family == .Helvetica
+}
+
+test "colors read and write as hex" {
+    assert hex_color([79, 140, 255, 255]) == "#4f8cff"
+    let .Some(c) = parse_color(" #4F8cff ") else { assert false; return }
+    assert c == [79, 140, 255, 255]
+    assert parse_color("#12345") is .None
+    assert parse_color("zzzzzz") is .None
+}

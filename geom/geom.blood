@@ -1,0 +1,87 @@
+/// Points, rectangles and the affine maps between page and screen coordinates.
+namespace geom
+
+@derive(Copy, Eq, Show)
+pub struct Point {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+}
+
+pub fn pt(x: f32, y: f32) -> Point { Point { x, y } }
+
+pub fn Point.add(p: Point, d: Point) -> Point { pt(p.x + d.x, p.y + d.y) }
+
+pub fn Point.sub(p: Point, q: Point) -> Point { pt(p.x - q.x, p.y - q.y) }
+
+pub fn Point.scaled(p: Point, s: f32) -> Point { pt(p.x * s, p.y * s) }
+
+/// Edges, with `y` growing downward.
+@derive(Copy, Eq, Show)
+pub struct Rect {
+    pub left: f32 = 0.0
+    pub top: f32 = 0.0
+    pub right: f32 = 0.0
+    pub bottom: f32 = 0.0
+}
+
+pub fn rect(left: f32, top: f32, right: f32, bottom: f32) -> Rect { Rect { left, top, right, bottom } }
+
+/// The smallest rectangle around four corners.
+pub fn around(q: [Point; 4]) -> Rect {
+    let r = rect(q[0].x, q[0].y, q[0].x, q[0].y)
+    for i in 1..4 {
+        r.left = std.f32.min(r.left, q[i].x)
+        r.top = std.f32.min(r.top, q[i].y)
+        r.right = std.f32.max(r.right, q[i].x)
+        r.bottom = std.f32.max(r.bottom, q[i].y)
+    }
+    r
+}
+
+pub fn Rect.width(r: Rect) -> f32 { r.right - r.left }
+
+pub fn Rect.height(r: Rect) -> f32 { r.bottom - r.top }
+
+pub fn Rect.center(r: Rect) -> Point { pt((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0) }
+
+pub fn Rect.contains(r: Rect, p: Point) -> bool {
+    p.x >= r.left && p.x <= r.right && p.y >= r.top && p.y <= r.bottom
+}
+
+pub fn Rect.translated(r: Rect, d: Point) -> Rect {
+    rect(r.left + d.x, r.top + d.y, r.right + d.x, r.bottom + d.y)
+}
+
+pub fn Rect.scaled(r: Rect, s: f32) -> Rect { rect(r.left * s, r.top * s, r.right * s, r.bottom * s) }
+
+pub fn Rect.grown(r: Rect, by: f32) -> Rect { rect(r.left - by, r.top - by, r.right + by, r.bottom + by) }
+
+/// (a*x + c*y + e, b*x + d*y + f).
+@derive(Copy, Show)
+pub struct Affine {
+    pub a: f32 = 1.0
+    pub b: f32 = 0.0
+    pub c: f32 = 0.0
+    pub d: f32 = 1.0
+    pub e: f32 = 0.0
+    pub f: f32 = 0.0
+}
+
+pub fn Affine.apply(m: Affine, p: Point) -> Point {
+    pt(m.a * p.x + m.c * p.y + m.e, m.b * p.x + m.d * p.y + m.f)
+}
+
+/// Map a direction: like `apply`, without the offset.
+pub fn Affine.apply_vec(m: Affine, v: Point) -> Point { pt(m.a * v.x + m.c * v.y, m.b * v.x + m.d * v.y) }
+
+/// This map followed by scaling everything by `s`.
+pub fn Affine.scaled(m: Affine, s: f32) -> Affine {
+    Affine { a: m.a * s, b: m.b * s, c: m.c * s, d: m.d * s, e: m.e * s, f: m.f * s }
+}
+
+pub fn Affine.inverse(m: Affine) -> Option<Affine> {
+    let det = m.a * m.d - m.b * m.c
+    if det.abs() < 0.000000001 { return .None }
+    let (a, b, c, d) = (m.d / det, -m.b / det, -m.c / det, m.a / det)
+    .Some(Affine { a, b, c, d, e: -(a * m.e + c * m.f), f: -(b * m.e + d * m.f) })
+}

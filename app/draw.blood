@@ -1,0 +1,139 @@
+namespace app
+
+/// The whole window. Layers, back to front: the main layout, Find & Replace, the open menu,
+/// and the "drop it here" message.
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    bind_keys(s, mut v)
+    let base = v.style(ui.Style { bg: .Some(color(BG)), color: .Some(color(TEXT)), font: font(12.5), clip_children: true })
+    v.stack("window", ui.Box { w: .Fill, h: .Fill, style: base }) { mut v =>
+        v.col("main", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            draw_toolbar(s, mut v)
+            v.row("body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                let open = s.doc.is_some()
+                if open && s.show_thumbs {
+                    draw_thumbnails(s, mut v)
+                    splitter(mut v, "thumbs-edge", .Thumbs)
+                }
+                draw_viewer(s, mut v)
+                if open && s.show_side {
+                    splitter(mut v, "side-edge", .Side)
+                    draw_side_panel(s, mut v)
+                }
+            }
+            draw_status(s, mut v)
+        }
+        if s.find.open && s.doc.is_some() { draw_find(s, mut v) }
+        if s.popup is .Some(p) { draw_popup(s, mut v, p) }
+        if s.dropping {
+            v.col("drop", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(color(BG, 0.85)) }) }) { mut v =>
+                say(mut v, "text", "Drop the PDF to open it", 20.0, ACCENT, true)
+            }
+        }
+    }
+}
+
+/// The strip between a panel and the page view; drag it to resize the panel.
+priv fn splitter(mut v: ui.View<Msg>, key: str, edge: Edge) {
+    v.rect(key, ui.Box { w: .Fixed(EDGE_WIDTH), h: .Fill, style: v.style(ui.Style { bg: .Some(color(PANEL)) }) })
+    v.on_input({ move e =>
+        match e.kind {
+            .Down { button: b, .. } => if b == .Left { .Send(.View(.HoldEdge(true))) } else { .Pass }
+            .Move => .Send(.View(.OverEdge { edge, x: e.rect.x + e.x }))
+            .Up | .Cancel => .Send(.View(.HoldEdge(false)))
+            .Leave => .Send(.View(.LeaveEdge))
+            _ => .Pass
+        }
+    })
+}
+
+// ------------------------------------------------------------------ status bar
+
+priv fn draw_status(s: State, mut v: ui.View<Msg>) {
+    v.row("status", ui.Box { h: .Fixed(STATUS_HEIGHT), gap: 14.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: v.style(ui.Style { bg: .Some(color(PANEL)) }) }) { mut v =>
+        let help = toolbar_help(mut v)
+        if help is .Some(text) {
+            say(mut v, "help", text, 12.0, TEXT)
+        } else if s.status is .Some(m) {
+            say(mut v, "message", m.text, 12.0, match m.kind { .Info => TEXT, .Ok => SUCCESS, .Warn => WARN, .Error => DANGER })
+        } else {
+            say(mut v, "hint", s.hint(), 12.0, MUTED)
+        }
+        v.spacer("gap", .Fill, .Fill)
+        let .Some(d) = s.doc else { return }
+        if s.hover_text() is .Some(text) { say(mut v, "hover", text, 12.0, ACCENT) }
+        say(mut v, "page", "Page ${s.page + 1} / ${s.page_count()}", 12.0, MUTED)
+        say(mut v, "count", "${s.items.len()} text objects", 12.0, MUTED)
+        if s.pointer_on_page() is .Some(p) {
+            let u = s.guides.unit
+            say(mut v, "pointer", "X ${u.value(p.x)}  Y ${u.value(p.y)} ${u.suffix()}", 12.0, MUTED)
+        }
+        say(mut v, "zoom", percent(s.shown_zoom()), 12.0, MUTED)
+        if d.edit_count() > 0 { say(mut v, "edits", "${d.edit_count()} edit(s)", 12.0, MUTED) }
+        if s.is_dirty() { say(mut v, "dirty", "● Modified", 12.0, WARN) }
+    }
+}
+
+/// What the user can do right now.
+pub fn State.hint(s: State) -> str {
+    if s.gesture is .Guide(_) { return "Release on the page to place the guide · Shift: stop on ruler ticks · Cmd: no snapping" }
+    if s.gesture is .Text(_) { return "Shift: move in a straight line · Cmd: move without snapping" }
+    if s.doc.is_none() { return "Open a PDF to start" }
+    if s.editor.is_some() { return "Enter to apply · Shift+Enter new line · Esc to cancel" }
+    if s.tool == .AddText { return "Click on the page where the new text should go" }
+    "Click text to edit · drag to move · drag from a ruler to add a guide"
+}
+
+/// What the pointer is over on the page view.
+pub fn State.hover_text(s: State) -> Option<str> {
+    let u = s.guides.unit
+    match s.hovered_spot() {
+        .Corner => .Some("Ruler units")
+        .Ruler(gives) => .Some("Drag onto the page for a ${std.text.lower(gives.label())} guide · right-click for units")
+        .Guide(i) => {
+            let g = s.guides.list[i]
+            .Some("${g.orientation.label()} guide · ${g.orientation.axis()} ${u.format(g.pos)}")
+        }
+        .Item(i) => {
+            let it = s.items[i]
+            .Some("${it.font.display_name()} · ${guides.fixed(it.size.to_f64(), 1)} pt${if it.visible { "" } else { " · invisible" }}")
+        }
+        _ => .None
+    }
+}
+
+// ------------------------------------------------------------------ thumbnails
+
+priv fn draw_thumbnails(s: State, mut v: ui.View<Msg>) {
+    let y0 = s.clamp_thumb_scroll(s.thumb_scroll)
+    let room = s.thumb_box()
+    let (first, end) = s.visible_thumbs()
+    v.stack("thumbs", ui.Box { w: .Fixed(s.thumbs_width), h: .Fill, style: v.style(ui.Style { bg: .Some(color(PANEL)), clip_children: true }) }) { mut v =>
+        for page in first..end {
+            let row = room.translated(geom.pt(0.0, page.to_f32() * THUMB_ROW - y0))
+            // The page's size in the box, as `draw_thumb` makes it.
+            let size = s.sizes[page]
+            let scale = std.f32.min(row.width() / size.x, row.height() / size.y)
+            let (w, h) = (size.x * scale, size.y * scale)
+            let sheet = geom.rect(row.center().x - w / 2.0, row.center().y - h / 2.0, row.center().x + w / 2.0, row.center().y + h / 2.0)
+            v.stack_ix(page, ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                fill(mut v, sheet, color(WHITE))
+                let current = page == s.page
+                outline(mut v, sheet, color(if current { ACCENT } else { BORDER }), if current { 2.0 } else { 1.0 })
+                write_centered(mut v, "${page + 1}", geom.pt(row.center().x, row.bottom + 13.0), font(11.5, current), color(if current { TEXT } else { MUTED }))
+                if s.thumbs.lookup(page) is .Some(t) {
+                    place(mut v, "image", sheet, { mut v => v.image("page", ui.Size { w, h }, t.image) })
+                }
+            }
+        }
+    }
+    v.on_input({ move e =>
+        match e.kind {
+            .Down { button: b, .. } => {
+                let page = ((e.y + y0) / THUMB_ROW).floor().to_u64()
+                if b == .Left && page < s.page_count() { .Send(.View(.GoTo(page))) } else { .Pass }
+            }
+            .Wheel { dy, .. } => .Send(.View(.ScrollThumbs(dy)))
+            _ => .Pass
+        }
+    })
+}

@@ -1,0 +1,82 @@
+namespace fonts
+
+/// Every family, whatever is on the machine running the tests.
+priv fn all() -> Installed { Installed { families: PICKABLE.to_vec() } }
+
+priv fn subset_arial() -> Original { Original { name: "ABCDEF+Arial", embedded: true } }
+
+test "font choice policy" {
+    let font = subset_arial()
+    let seen = Glyphs.of("Helo Wrd")
+
+    // Auto keeps the original font when it has every glyph...
+    let keep = Choice.Auto.for_existing(font, "Hello", seen, true, true, all())
+    assert keep == Decision { spec: ORIGINAL, note: .None }
+    // ...and substitutes the closest standard font, in the original's style, otherwise.
+    let sub = Choice.Auto.for_existing(font, "Hello Moon", seen, true, true, all())
+    assert sub.spec == Spec { family: .Helvetica }
+    assert sub.note == .Some(.Substituted(sub.spec))
+
+    // Forcing the original font warns about the missing glyphs.
+    let forced = Choice.Pick(.Original).for_existing(font, "Hello Moon", seen, false, false, all())
+    assert forced == Decision { spec: ORIGINAL, note: .Some(.MayLackGlyphs) }
+
+    // An explicit family uses the requested style.
+    let times = Choice.Pick(.Times).for_existing(font, "Hello", seen, true, false, all())
+    assert times == Decision { spec: Spec { family: .Times, bold: true }, note: .None }
+
+    // New text never keeps an "original" font.
+    assert Choice.Auto.new_text_family() == .Helvetica
+    assert Choice.Pick(.Original).new_text_family() == .Helvetica
+    assert Choice.Pick(.Courier).new_text_family() == .Courier
+    let cyrillic = Choice.Pick(.Times).for_new("Привет", true, false, all())
+    assert cyrillic.spec == Spec { family: .TimesNewRoman, bold: true }
+    assert cyrillic.note == .Some(.UnicodeFont(cyrillic.spec))
+}
+
+test "subset tags are stripped" {
+    assert strip_subset_tag("ABCDEF+Arial-BoldMT") == "Arial-BoldMT"
+    assert strip_subset_tag("ABCDEF~Arial-BoldMT") == "Arial-BoldMT"
+    assert strip_subset_tag("Helvetica") == "Helvetica"
+    assert strip_subset_tag("abcdef+Arial") == "abcdef+Arial"
+}
+
+test "winansi detection" {
+    assert !needs_unicode("Hola, señor. ¿Qué tal? 10 €")
+    assert needs_unicode("Привет")
+    assert needs_unicode("日本語")
+}
+
+test "original font glyph check" {
+    let seen = Glyphs.of("Helo Wrd")
+    assert original_can_render(subset_arial(), "Hello World", seen)
+    assert !original_can_render(subset_arial(), "Hello Moon", seen)
+    assert !original_can_render(subset_arial(), "Hello", Glyphs.new())
+    // The viewer supplies a font that isn't embedded.
+    assert original_can_render(Original { name: "Arial" }, "Moon", seen)
+}
+
+test "substitution matches the style" {
+    let serif = Original { name: "XYZABC+TimesNewRomanPS-BoldMT", embedded: true, bold: true }
+    assert substitute(serif, "abc", all()) == Spec { family: .Times, bold: true }
+    assert substitute(Original { name: "Liberation Sans Serif" }, "abc", all()).family == .Helvetica
+    // Fonts that only come with Windows fall back to a sans serif.
+    assert substitute(Original { name: "Calibri-Bold", bold: true }, "abc", all()) == Spec { family: .Helvetica, bold: true }
+    // So does a family that isn't installed.
+    let few = Installed { families: [.Helvetica] }
+    assert substitute(Original { name: "Verdana" }, "abc", few).family == .Helvetica
+    assert substitute(Original { name: "Verdana" }, "Привет", few).family == .Helvetica
+}
+
+test "macOS has a file for every embedded family" {
+    provide { std.sys.Host } {
+        let installed = Installed.scan()
+        for i in 0..9 {
+            assert installed.has(PICKABLE[i])
+        }
+        assert Spec { family: .Georgia, bold: true, italic: true }.file_path() == .Some("/System/Library/Fonts/Supplemental/Georgia Bold Italic.ttf")
+        // Tahoma has no italics.
+        assert Spec { family: .Tahoma, bold: true, italic: true }.file_path() == .Some("/System/Library/Fonts/Supplemental/Tahoma Bold.ttf")
+        assert Spec { family: .Helvetica }.file_path() == .None
+    }
+}

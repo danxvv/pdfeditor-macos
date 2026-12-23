@@ -1,0 +1,189 @@
+namespace document
+
+/// Line height as a multiple of the font size when text spans multiple lines.
+pub const LINE_GAP: f32 = 1.2
+
+/// A change to the document. Ops address objects by their index in the page's object list,
+/// so they must be deterministic: undo reloads the file and replays every op in order.
+///
+/// To add a new kind of edit: add a variant, and handle it in `Op.apply` and `Op.add_pages`.
+/// End every page mutation with `regenerate`.
+pub enum Op {
+    Update { edit: UpdateText }
+    Move { by: MoveObject }
+    Delete { object: DeleteObject }
+    Add { text: AddText }
+    /// Several ops undone/redone as a single step.
+    Batch { ops: Vec<Op> }
+}
+
+/// Change the text (and optionally font, size, color) of an existing text object.
+///
+/// With the `Original` family the object is edited in place. Any other font replaces the
+/// object with new ones at the same index (PDFium can't change an existing object's font),
+/// which keeps the drawing order. Extra lines become extra objects right after it, so a
+/// multi-line update shifts the indices of the objects that follow.
+pub struct UpdateText {
+    pub page: u64
+    pub index: u64
+    pub text: str
+    pub font: fonts.Spec
+    /// New visual font size in points.
+    pub size: Option<f32> = .None
+    pub color: Option<[u8; 4]> = .None
+}
+
+/// Move an object by (dx, dy) page points.
+@derive(Copy)
+pub struct MoveObject {
+    pub page: u64
+    pub index: u64
+    pub dx: f32
+    pub dy: f32
+}
+
+/// Remove an object. Later objects on the page shift down by one index.
+@derive(Copy)
+pub struct DeleteObject {
+    pub page: u64
+    pub index: u64
+}
+
+/// Add new text with its first baseline at (x, y). Each line becomes its own text object,
+/// appended at the end of the page's object list.
+pub struct AddText {
+    pub page: u64
+    pub x: f32
+    pub y: f32
+    pub text: str
+    pub font: fonts.Spec
+    pub size: f32
+    pub color: [u8; 4]
+}
+
+pub fn Op.apply(op: Op, mut live: Live) needs { pdfium.Lib, std.sys.Fs } fails { pdfium.Error } {
+    match op {
+        .Update(edit) => apply_update(edit, mut live)?
+        .Move(by) => {
+            let page = live.doc.page(by.page)?
+            defer page.close()
+            page.object(by.index)?.translate(by.dx, by.dy)
+            page.regenerate()?
+        }
+        .Delete(object) => {
+            let page = live.doc.page(object.page)?
+            defer page.close()
+            page.remove(object.index)?
+            page.regenerate()?
+        }
+        .Add(text) => apply_add(text, mut live)?
+        .Batch(ops) => {
+            for each in ops { each.apply(mut live)? }
+        }
+    }
+}
+
+/// Append the pages this op changes to `out`.
+pub fn Op.add_pages(op: Op, mut out: Vec<u64>) {
+    match op {
+        .Update(edit) => out.push(edit.page)
+        .Move(by) => out.push(by.page)
+        .Delete(object) => out.push(object.page)
+        .Add(text) => out.push(text.page)
+        .Batch(ops) => {
+            for each in ops { each.add_pages(mut out) }
+        }
+    }
+}
+
+/// An object that an op changes.
+@derive(Copy)
+pub struct Target {
+    pub page: u64
+    pub index: u64
+}
+
+/// Append the objects this op changes to `out`. New text has none: it goes into content of its own.
+pub fn Op.add_targets(op: Op, mut out: Vec<Target>) {
+    match op {
+        .Update(edit) => out.push(Target { page: edit.page, index: edit.index })
+        .Move(by) => out.push(Target { page: by.page, index: by.index })
+        .Delete(object) => out.push(Target { page: object.page, index: object.index })
+        .Add(_) => {}
+        .Batch(ops) => {
+            for each in ops { each.add_targets(mut out) }
+        }
+    }
+}
+
+priv fn apply_add(add: AddText, mut live: Live) needs { pdfium.Lib, std.sys.Fs } fails { pdfium.Error } {
+    let font = live.font(add.font)?
+    let page = live.doc.page(add.page)?
+    defer page.close()
+    let lines = split_lines(add.text)
+    for i in 0..lines.len() {
+        // PDFium has no empty text objects; a blank line only takes up room.
+        if lines[i].is_empty() { continue }
+        let o = live.doc.new_text(lines[i], font, add.size)?
+        o.translate(add.x, add.y - i.to_f32() * add.size * LINE_GAP)
+        o.set_fill(add.color)?
+        page.append(o)
+    }
+    page.regenerate()?
+}
+
+priv fn apply_update(edit: UpdateText, mut live: Live) needs { pdfium.Lib, std.sys.Fs } fails { pdfium.Error } {
+    let lines = split_lines(edit.text)
+    let in_place = edit.font.family == .Original
+    let page = live.doc.page(edit.page)?
+    defer page.close()
+
+    // Read the properties of the existing object.
+    let old = page.object(edit.index)?
+    if !old.is_text() { fail pdfium.Error { message: "The selected object is not text" } }
+    let .Some(matrix) = old.matrix() else {
+        fail pdfium.Error { message: "PDFium could not read where the text is" }
+    }
+    let size = old.font_size()
+    if edit.size is .Some(visual) { size = std.f32.max(visual / vertical_scale(matrix), 0.1) }
+    let fill = edit.color ?? old.fill() ?? [0, 0, 0, 255]
+    let mode = old.render_mode()
+    let font = if in_place { old.font() } else { live.font(edit.font)? }
+
+    // The old object stays until the new ones are in: it may be all that keeps its font loaded.
+    let next = edit.index + 1
+    let keep = in_place && !lines[0].is_empty()
+    if keep {
+        old.set_text(lines[0])?
+        if edit.size.is_some() { old.set_font_size(size)? }
+        if edit.color.is_some() { old.set_fill(fill)? }
+    }
+
+    let first: u64 = if keep { 1 } else { 0 }
+    for i in first..lines.len() {
+        // PDFium has no empty text objects; a blank line only takes up room.
+        if lines[i].is_empty() { continue }
+        let o = live.doc.new_text(lines[i], font, size)?
+        // Later lines go down along the text's own vertical axis.
+        let shift = -i.to_f32() * size * LINE_GAP
+        let at = matrix
+        at.e += matrix.c * shift
+        at.f += matrix.d * shift
+        o.transform(at)
+        o.set_fill(fill)?
+        if mode > 0 { o.set_render_mode(mode)? }
+        page.insert(o, next)?
+        next += 1
+    }
+    if !keep { page.remove(edit.index)? }
+    page.regenerate()?
+}
+
+/// Length of the text's vertical axis in page space (handles rotated text).
+pub fn vertical_scale(m: pdfium.sys.Matrix) -> f32 {
+    let s = (m.c * m.c + m.d * m.d).sqrt()
+    if s > 0.000001 { s } else { 1.0 }
+}
+
+/// Split text into lines; empty input still yields one (empty) line.
+pub fn split_lines(text: str) -> Vec<str> { text.replace("\r\n", "\n").split("\n") }

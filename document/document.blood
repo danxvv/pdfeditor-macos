@@ -1,0 +1,204 @@
+/// The editable PDF document.
+///
+/// Every modification is an `Op`. Ops are applied to the live PDFium document right away
+/// (so the rendered page always shows the real result), and also recorded in a history.
+/// Undo reloads the original bytes and replays the history, which keeps object indices
+/// deterministic and avoids having to write an inverse for every operation.
+///
+/// `EditorDoc` is what the UI talks to. The work happens in:
+/// - `ops.blood`: the edit operations.
+/// - `history.blood`: the undo/redo log.
+/// - `live.blood`: the loaded PDFium document plus the fonts loaded into it.
+/// - `text.blood`: reading text objects, and the glyphs each font has drawn.
+/// - `render.blood`: drawing pages, and mapping page points to pixels.
+/// - `rewriting.blood`: keeping the rest of a page intact when an edit rewrites it.
+namespace document
+
+@derive(Eq, Show)
+pub enum OpenError {
+    NeedsPassword
+    WrongPassword
+    Other { message: str }
+}
+
+/// An open document. `close` it when done.
+pub struct EditorDoc {
+    live: Live
+    /// The file as it was opened, with its font subsets marked. Undo reloads it and replays the
+    /// history.
+    base: Vec<u8>
+    password: Option<str>
+    /// Where the document is saved; `None` until it has a file.
+    pub path: Option<str>
+    history: History<Op>
+    glyphs: GlyphIndex
+    /// Goes up on every change.
+    rev: u64
+    /// For each page, `rev` at the last change that touched it.
+    page_revs: Vec<u64>
+}
+
+pub fn EditorDoc.open(move bytes: Vec<u8>, move password: Option<str>, move path: Option<str>) -> EditorDoc needs { pdfium.Lib } fails { OpenError } {
+    let _ = mark_subsets(mut bytes)
+    let live = Live.load(bytes, password) catch {
+        pdfium.LoadError.Password => { fail if password.is_some() { OpenError.WrongPassword } else { OpenError.NeedsPassword } }
+        pdfium.LoadError.Format => { fail .Other("The file is not a valid PDF or is damaged.") }
+        pdfium.LoadError.Security => { fail .Other("The PDF uses an unsupported security handler.") }
+        pdfium.LoadError.Other(code) => { fail .Other("PDFium error $code") }
+    }
+    if hides_font_names(bytes) {
+        // PDFium writes files without object streams.
+        let plain = live.doc.save() ?? []
+        if mark_subsets(mut plain) > 0 {
+            let again = try { Live.load(plain, password)? }
+            if move again is .Ok(marked) {
+                live.doc.close()
+                live = move marked
+                bytes = plain
+            }
+        }
+    }
+    let page_revs: Vec<u64> = Vec.filled(live.doc.page_count(), 0)
+    EditorDoc {
+        live, base: bytes, password, path
+        history: History.new()
+        glyphs: GlyphIndex { by_font: Map.new(), scanned: Set.new() }
+        rev: 0
+        page_revs
+    }
+}
+
+pub fn EditorDoc.close(d: EditorDoc) needs { pdfium.Lib } { d.live.doc.close() }
+
+// ------------------------------------------------------------------------ info
+
+pub fn EditorDoc.page_count(d: EditorDoc) -> u64 { d.page_revs.len() }
+
+/// Page size in points (as displayed, with page rotation applied).
+pub fn EditorDoc.page_size(d: EditorDoc, page: u64) -> geom.Point needs { pdfium.Lib } {
+    let (w, h) = d.live.doc.page_size(page) ?? (612.0, 792.0)
+    geom.pt(w, h)
+}
+
+/// Changes whenever `page` changes.
+pub fn EditorDoc.page_rev(d: EditorDoc, page: u64) -> u64 { if page < d.page_revs.len() { d.page_revs[page] } else { 0 } }
+
+/// Changes whenever any page changes.
+pub fn EditorDoc.rev(d: EditorDoc) -> u64 { d.rev }
+
+pub fn EditorDoc.is_dirty(d: EditorDoc) -> bool { d.history.is_dirty() }
+
+pub fn EditorDoc.can_undo(d: EditorDoc) -> bool { d.history.can_undo() }
+
+pub fn EditorDoc.can_redo(d: EditorDoc) -> bool { d.history.can_redo() }
+
+pub fn EditorDoc.edit_count(d: EditorDoc) -> u64 { d.history.len() }
+
+pub fn EditorDoc.file_name(d: EditorDoc) -> str {
+    if d.path is .Some(p) { std.path.file_name(p) ?? p.clone() } else { "Untitled.pdf" }
+}
+
+/// Every character seen drawn with the font called `name`.
+pub fn EditorDoc.glyphs_for(d: EditorDoc, name: str) -> fonts.Glyphs { d.glyphs.by_font.lookup_str(name) ?? fonts.Glyphs.new() }
+
+// --------------------------------------------------------------------- reading
+
+/// All non-empty text objects on a page.
+pub fn EditorDoc.text_items(mut d: EditorDoc, page_index: u64) -> Vec<TextItem> needs { pdfium.Lib } fails { pdfium.Error } {
+    let page = d.live.doc.page(page_index)?
+    defer page.close()
+    read_items(page, page_index, mut d.glyphs)?
+}
+
+pub fn EditorDoc.page_text(d: EditorDoc, page_index: u64) -> str needs { pdfium.Lib } fails { pdfium.Error } {
+    let page = d.live.doc.page(page_index)?
+    defer page.close()
+    read_text(page)?
+}
+
+/// The text of every page, with a heading above each.
+pub fn EditorDoc.all_text(d: EditorDoc) -> str needs { pdfium.Lib } fails { pdfium.Error } {
+    let out = ""
+    for i in 0..d.page_count() {
+        if i > 0 { out.push("\n\n") }
+        out.push("----- Page ${i + 1} -----\n")
+        out.push(d.page_text(i)?.replace("\r\n", "\n"))
+    }
+    out
+}
+
+/// Draw a page at `scale` pixels per point, but at most `max_side` pixels large.
+pub fn EditorDoc.render(d: EditorDoc, page_index: u64, scale: f32, max_side: u64) -> RenderedPage needs { pdfium.Lib } fails { pdfium.Error } {
+    let page = d.live.doc.page(page_index)?
+    defer page.close()
+    rasterize(d.live.doc, page, scale, max_side)?
+}
+
+// --------------------------------------------------------------------- editing
+
+/// Apply an op and record it in the history. On failure the document is unchanged.
+pub fn EditorDoc.apply(mut d: EditorDoc, move op: Op) needs { pdfium.Lib, std.sys.Fs } fails { pdfium.Error } {
+    d.run(op)?
+    d.touch(op)
+    d.history.push(op)
+}
+
+pub fn EditorDoc.undo(mut d: EditorDoc) needs { pdfium.Lib, std.sys.Fs } fails { pdfium.Error } {
+    if !d.history.undo() { return }
+    if d.history.peek_redo() is .Some(op) { d.touch(op) }
+    d.rebuild()?
+}
+
+pub fn EditorDoc.redo(mut d: EditorDoc) needs { pdfium.Lib, std.sys.Fs } fails { pdfium.Error } {
+    let .Some(op) = d.history.peek_redo() else { return }
+    d.run(op)?
+    d.touch(op)
+    let _ = d.history.redo()
+}
+
+/// Apply `op` to the live document. It may fail halfway, so then start over from the history.
+priv fn EditorDoc.run(mut d: EditorDoc, op: Op) needs { pdfium.Lib, std.sys.Fs } fails { pdfium.Error } {
+    op.apply(mut d.live) catch {
+        e => {
+            d.rebuild() ?? {}
+            fail e
+        }
+    }
+}
+
+priv fn EditorDoc.touch(mut d: EditorDoc, op: Op) {
+    d.rev += 1
+    let pages: Vec<u64> = []
+    op.add_pages(mut pages)
+    for p in pages {
+        if p < d.page_revs.len() { d.page_revs[p] = d.rev }
+    }
+}
+
+/// The document as it was opened.
+pub fn EditorDoc.load_base(d: EditorDoc) -> Live needs { pdfium.Lib } fails { pdfium.Error } {
+    Live.load(d.base, d.password) catch {
+        _ => { fail pdfium.Error { message: "The original file could not be read again" } }
+    }
+}
+
+/// Reload the original file and replay the history.
+priv fn EditorDoc.rebuild(mut d: EditorDoc) needs { pdfium.Lib, std.sys.Fs } fails { pdfium.Error } {
+    let fresh = d.load_base()?
+    d.live.doc.close()
+    d.live = fresh
+    for op in d.history.applied() { op.apply(mut d.live)? }
+}
+
+// ---------------------------------------------------------------------- saving
+
+/// Write the document to `path`, replacing the file in one step, and make that its file.
+pub fn EditorDoc.save_to(mut d: EditorDoc, path: str) needs { pdfium.Lib, std.sys.Fs } fails { pdfium.Error } {
+    let bytes = d.live.doc.save()?
+    let _ = unmark_subsets(mut bytes)
+    std.sys.Fs.write_atomic(path, bytes) catch {
+        e => { fail pdfium.Error { message: "Could not write $path: $e" } }
+    }
+    d.path = .Some(path.clone())
+    d.history.mark_saved()
+}

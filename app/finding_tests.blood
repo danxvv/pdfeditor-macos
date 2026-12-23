@@ -1,0 +1,14 @@
+namespace app
+
+test "replace is case aware" {
+    assert replace_matches("Hello hello", "hello", "bye", true) == ("Hello bye", 1)
+    assert replace_matches("Hello hello", "hello", "bye", false) == ("bye bye", 2)
+    assert replace_matches("Ñandú", "ñ", "n", false) == ("nandú", 1)
+    assert count_matches("abc", "", false) == 0
+    assert count_matches("abcab", "abc", true) == 1
+}
+
+test "long results are shortened" {
+    assert ellipsize("  short  ", 10) == "short"
+    assert ellipsize("abcdef", 3) == "abc…"
+}

@@ -1,0 +1,20 @@
+Package {
+    name: "pdf_editor"
+    version: "0.1.0"
+    entry: "app.main"
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: ["FPDF*", "malloc", "realloc", "free", "memcpy", "pe_*"]
+        macos: Link {
+            c_sources: ["mac/shim.m"]
+            c_flags: ["-std=c17", "-fobjc-arc", "-Wall", "-Wextra"]
+            frameworks: ["AppKit", "Foundation"]
+            lib_dirs: ["vendor/pdfium"]
+            libs: ["pdfium"]
+        }
+    }
+}

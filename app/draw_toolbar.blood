@@ -1,0 +1,99 @@
+namespace app
+
+/// How much of the toolbar fits.
+@derive(Copy, Eq)
+priv enum Room { Full, SomeLabels, IconsOnly }
+
+struct Help {
+    key: str
+    text: str
+}
+
+/// Help for the toolbar's buttons, shown in the status bar while the pointer is on them.
+priv fn helps() -> Vec<Help> {
+    [
+        Help { key: "open", text: "Open a PDF (Cmd+O)" }
+        Help { key: "save", text: "Save (Cmd+S)" }
+        Help { key: "save-as", text: "Save a copy (Shift+Cmd+S)" }
+        Help { key: "undo", text: "Undo (Cmd+Z)" }
+        Help { key: "redo", text: "Redo (Shift+Cmd+Z)" }
+        Help { key: "select", text: "Click text to edit it, drag text to move it" }
+        Help { key: "add", text: "Click anywhere on the page to place new text" }
+        Help { key: "find", text: "Find & replace (Cmd+F)" }
+        Help { key: "boxes", text: "Outline every text object on the page" }
+        Help { key: "rulers", text: "Show rulers (Cmd+R). Drag from a ruler onto the page to add a guide" }
+        Help { key: "guides", text: "Guides and snapping" }
+        Help { key: "previous", text: "Previous page (Page Up)" }
+        Help { key: "next", text: "Next page (Page Down)" }
+        Help { key: "zoom-out", text: "Zoom out (Cmd+-)" }
+        Help { key: "zoom", text: "Zoom. Hold Cmd and scroll, or pinch, to zoom at the pointer" }
+        Help { key: "zoom-in", text: "Zoom in (Cmd++)" }
+        Help { key: "pages", text: "Show/hide page thumbnails" }
+        Help { key: "panel", text: "Show/hide the properties panel" }
+    ]
+}
+
+/// Help for the toolbar button under the pointer.
+pub fn toolbar_help(mut v: ui.View<Msg>) -> Option<str> {
+    let bar = ui.key("window").child("main").child("bar")
+    for h in helps() {
+        if v.is_hovered(bar.child(h.key).child("action")) { return .Some(h.text.clone()) }
+    }
+    .None
+}
+
+pub fn draw_toolbar(s: State, mut v: ui.View<Msg>) {
+    let open = s.doc.is_some()
+    let room: Room = if s.window.w >= 1440.0 { .Full } else if s.window.w >= 1150.0 { .SomeLabels } else { .IconsOnly }
+    // `minor` buttons lose their label first.
+    let major = Look { compact: room == .IconsOnly, enabled: open }
+    let minor = Look { compact: room != .Full, enabled: open }
+    v.row("bar", ui.Box { h: .Fixed(TOOLBAR_HEIGHT), gap: 6.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: v.style(ui.Style { bg: .Some(color(PANEL)) }) }) { mut v =>
+        button(mut v, "open", "folder", "Open", Look { compact: major.compact }, .File(.Open))
+        let save = major
+        save.tone = if s.is_dirty() { .Success } else { .Plain }
+        button(mut v, "save", "square.and.arrow.down", "Save", save, .File(.Save))
+        button(mut v, "save-as", "square.and.arrow.down.on.square", "Save As…", minor, .File(.SaveAs))
+        separator(mut v, "s1")
+        let (can_undo, can_redo) = if s.doc is .Some(d) { (d.can_undo(), d.can_redo()) } else { (false, false) }
+        button(mut v, "undo", "arrow.uturn.backward", "Undo", Look { compact: minor.compact, enabled: can_undo }, .Edit(.Undo))
+        button(mut v, "redo", "arrow.uturn.forward", "Redo", Look { compact: minor.compact, enabled: can_redo }, .Edit(.Redo))
+        separator(mut v, "s2")
+        button(mut v, "select", "character.cursor.ibeam", "Edit text", major.switched(open && s.tool == .Select), .View(.SetTool(.Select)))
+        button(mut v, "add", "plus", "Add text", major.switched(open && s.tool == .AddText), .View(.SetTool(.AddText)))
+        button(mut v, "find", "magnifyingglass", "Find", major, .Find(.Open))
+        button(mut v, "boxes", "rectangle.dashed", "Boxes", minor.switched(open && s.show_boxes), .View(.ToggleBoxes))
+        button(mut v, "rulers", "ruler", "Rulers", minor.switched(open && s.guides.show_rulers), .Guide(.ToggleRulers))
+        menu_button(mut v, "guides", "squareshape.split.3x3", "Guides", major, .Guides)
+        if !open { return }
+        separator(mut v, "s3")
+        let icon = Look { compact: true }
+        button(mut v, "previous", "chevron.left", "Previous page", icon.enabled_if(s.page > 0), .View(.PreviousPage))
+        text_field(mut v, "number", "Page number", s.field_text(.PageNumber), .Fixed(44.0), { move t => .View(.Typed { field: .PageNumber, text: t }) })
+        say(mut v, "of", "of ${s.page_count()}", 12.5, MUTED)
+        button(mut v, "next", "chevron.right", "Next page", icon.enabled_if(s.page + 1 < s.page_count()), .View(.NextPage))
+        separator(mut v, "s4")
+        button(mut v, "zoom-out", "minus", "Zoom out", icon, .View(.ZoomOut))
+        menu_button(mut v, "zoom", "", s.zoom.label(s.shown_zoom()), Look { min_width: 104.0 }, .Zoom)
+        button(mut v, "zoom-in", "plus", "Zoom in", icon, .View(.ZoomIn))
+        v.spacer("gap", .Fill, .Fill)
+        button(mut v, "pages", "sidebar.left", "Pages", minor.switched(s.show_thumbs), .View(.ToggleThumbs))
+        button(mut v, "panel", "sidebar.right", "Panel", minor.switched(s.show_side), .View(.ToggleSide))
+    }
+}
+
+priv fn Look.switched(l: Look, on: bool) -> Look {
+    let out = l
+    out.on = on
+    out
+}
+
+priv fn Look.enabled_if(l: Look, enabled: bool) -> Look {
+    let out = l
+    out.enabled = enabled
+    out
+}
+
+priv fn separator(mut v: ui.View<Msg>, key: str) {
+    v.rect(key, ui.Box { w: .Fixed(1.0), h: .Fixed(22.0), style: v.style(ui.Style { bg: .Some(color(BORDER, 0.8)) }) })
+}

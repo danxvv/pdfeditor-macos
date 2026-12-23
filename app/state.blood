@@ -1,0 +1,268 @@
+/// The editor window.
+///
+/// `State` is everything the window shows. Drawing (`draw_*.blood`) only reads it and sends
+/// `Msg`s; `update` is the one place that changes it, handing each message to the feature
+/// that owns it:
+/// - `files.blood`: open, save, export, passwords, the unsaved-changes guard.
+/// - `editing.blood`: the open editor, committing edits, undo/redo.
+/// - `navigation.blood`: the page, zoom, scrolling, tools and panels.
+/// - `finding.blood`: Find & Replace.
+/// - `guiding.blood`: guides, snapping and units.
+/// - `pointer.blood`: clicking and dragging on the page view.
+///
+/// Native dialogs and the clipboard need the window, so features queue a `Task`; the main
+/// loop (`main.blood`) runs it and sends the answer back as a message.
+namespace app
+
+pub enum Msg {
+    File { m: FileMsg }
+    Edit { m: EditMsg }
+    View { m: ViewMsg }
+    Find { m: FindMsg }
+    Guide { m: GuideMsg }
+    Pointer { m: PointerMsg }
+    /// The window was resized, or gained or lost focus.
+    Window { info: ui.WindowInfo }
+    /// Take down status message number `seq`, unless there's a newer one.
+    StatusExpired { seq: u64 }
+    /// Something from `mac.next_event` is waiting; the main loop reads it.
+    Native
+}
+
+/// Work for the main loop.
+@derive(Eq, Show)
+pub enum Task {
+    PickFile { folder: Option<str> }
+    PickSavePath { folder: Option<str>, name: str, next: Next }
+    PickExportPath { folder: Option<str>, name: str }
+    ConfirmDiscard { name: str, what: str, next: Next }
+    AskPassword { name: str, wrong: bool }
+    ShowError { title: str, text: str }
+    Copy { text: str }
+    Paste
+    Quit
+}
+
+/// What to do once unsaved changes are saved or given up.
+@derive(Eq, Show)
+pub enum Next {
+    Nothing
+    PickFile
+    OpenPath { path: str }
+    Quit
+}
+
+@derive(Copy, Eq, Show)
+pub enum StatusKind { Info, Ok, Warn, Error }
+
+pub struct Status {
+    pub kind: StatusKind
+    pub text: str
+    seq: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum Tool {
+    /// Click text to edit it, drag it to move it.
+    Select
+    /// Click on the page to place new text.
+    AddText
+}
+
+@derive(Copy, Eq, Show)
+pub enum SideTab { Properties, PageText, Guides }
+
+/// A drop-down menu, or the color picker.
+@derive(Copy, Eq, Show)
+pub enum PopupKind {
+    Zoom
+    Guides
+    Units
+    /// The open editor's font or color, or the ones for new text.
+    Font
+    Color
+    /// Right-click menu of a guide.
+    OneGuide { index: u64 }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Popup {
+    pub kind: PopupKind
+    /// What it hangs from, in window coordinates.
+    pub from: geom.Rect
+}
+
+/// A text field that edits a number or a color. While it's being typed in, `State.draft`
+/// holds the text as typed.
+@derive(Copy, Eq, Show)
+pub enum ValueField {
+    PageNumber
+    TextSize
+    HexColor
+    NewGuide
+    GuideAt { index: u64 }
+}
+
+pub struct Draft {
+    pub field: ValueField
+    pub text: str
+}
+
+/// The current page as last drawn.
+@derive(Copy)
+pub struct PageImage {
+    pub page: u64
+    pub rev: u64
+    pub zoom: f32
+    /// Pixels per point of the screen.
+    pub density: f32
+    pub image: ui.ImageId
+}
+
+@derive(Copy)
+pub struct Thumb {
+    pub rev: u64
+    /// Pixels per page point.
+    pub scale: f32
+    pub image: ui.ImageId
+}
+
+/// The edge between a panel and the page view.
+@derive(Copy, Eq, Show)
+pub enum Edge { Thumbs, Side }
+
+/// A page at a certain revision.
+@derive(Copy, Eq, Show)
+pub struct PageKey {
+    pub page: u64
+    pub rev: u64
+}
+
+pub struct State {
+    pub fonts: fonts.Installed
+    pub window: ui.WindowInfo = ui.WindowInfo {}
+
+    // The open document, and what's derived from it.
+    pub doc: Option<document.EditorDoc> = .None
+    /// Page sizes in points.
+    pub sizes: Vec<geom.Point> = []
+    pub page: u64 = 0
+    pub image: Option<PageImage> = .None
+    pub thumbs: Map<u64, Thumb> = Map.new()
+    /// Images to free.
+    pub stale_images: Vec<ui.ImageId> = []
+    /// Text objects of the current page, and their bounds in display points (same order).
+    pub items: Vec<document.TextItem> = []
+    pub bounds: Vec<guides.Bounds> = []
+    pub items_key: Option<PageKey> = .None
+    pub page_text: str = ""
+    pub page_text_key: Option<PageKey> = .None
+    /// Page points -> display points (see `guides`), and back.
+    pub to_display: geom.Affine = geom.Affine {}
+    pub from_display: Option<geom.Affine> = .None
+
+    // Editing.
+    pub tool: Tool = .Select
+    pub editor: Option<Editor> = .None
+    pub new_text: NewText = NewText {}
+    pub gesture: Gesture = .None
+
+    // Features with their own state.
+    pub guides: GuideState = GuideState {}
+    pub find: FindState = FindState {}
+    pub locked: Option<LockedFile> = .None
+
+    // View.
+    pub zoom: Zoom = Zoom {}
+    /// How far the page is scrolled, in screen points.
+    pub scroll: geom.Point = geom.Point {}
+    pub thumb_scroll: f32 = 0.0
+    /// Bring this text object, as (page, object index), into view once the page is read.
+    pub scroll_to: Option<(u64, u64)> = .None
+    pub show_boxes: bool = false
+    pub show_thumbs: bool = true
+    pub show_side: bool = true
+    pub side_tab: SideTab = .Properties
+    pub thumbs_width: f32 = 170.0
+    pub side_width: f32 = 310.0
+    /// The panel edge under the pointer, and whether it's being dragged.
+    pub edge: Option<Edge> = .None
+    pub resizing: bool = false
+    pub popup: Option<Popup> = .None
+    /// A file is being dragged over the window.
+    pub dropping: bool = false
+
+    // Input.
+    /// The pointer, relative to the page view.
+    pub pointer: Option<geom.Point> = .None
+    pub mods: ui.Mods = ui.Mods {}
+    /// A single-line field has the keyboard.
+    pub in_field: bool = false
+    pub draft: Option<Draft> = .None
+    /// Give the keyboard to this node after the update.
+    pub focus: Option<ui.Id> = .None
+
+    pub status: Option<Status> = .None
+    pub tasks: Vec<Task> = []
+    /// Counts status messages and zoom changes, to match timers with what they were set for.
+    seq: u64 = 0
+    /// The `seq` that timers were last set for.
+    timed_seq: u64 = 0
+}
+
+/// What handlers may use.
+pub bundle Desk = { pdfium.Lib, std.sys.Fs }
+
+pub fn update(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { Desk } {
+    match move msg {
+        .File(m) => s.on_file(move m)
+        .Edit(m) => s.on_edit(move m)
+        .View(m) => s.on_view(m)
+        .Find(m) => s.on_find(move m)
+        .Guide(m) => s.on_guide(m)
+        .Pointer(m) => s.on_pointer(m)
+        .Window(info) => { s.window = info }
+        .StatusExpired(seq) => {
+            if s.status is .Some(now) && now.seq == seq { s.status = .None }
+        }
+        .Native => {}
+    }
+    if s.seq != s.timed_seq {
+        s.timed_seq = s.seq
+        if s.status is .Some(now) && now.seq == s.seq {
+            c.after(std.time.seconds(if now.kind == .Error { 12 } else { 6 }), .StatusExpired(s.seq))
+        }
+        if s.zoom.settling { c.after(std.time.millis(160), .View(.ZoomSettled(s.seq))) }
+    }
+    if s.focus is .Some(id) {
+        c.focus(id)
+        s.focus = .None
+    }
+}
+
+/// Show a message in the status bar for a while.
+pub fn State.say(mut s: State, kind: StatusKind, text: str) {
+    s.seq += 1
+    s.status = .Some(Status { kind, text: text.clone(), seq: s.seq })
+}
+
+/// Unsaved changes in the document or in the open editor.
+pub fn State.is_dirty(s: State) -> bool {
+    if s.doc is .Some(d) && d.is_dirty() { return true }
+    s.editor is .Some(e) && e.is_modified()
+}
+
+/// A text box or field has the keyboard.
+pub fn State.is_typing(s: State) -> bool { s.in_field || s.editor.is_some() }
+
+pub fn State.title(s: State) -> str {
+    let .Some(d) = s.doc else { return "PDF Editor" }
+    "${d.file_name()}${if s.is_dirty() { " *" } else { "" }} - PDF Editor"
+}
+
+pub fn State.page_count(s: State) -> u64 { s.sizes.len() }
+
+/// The current page at its current revision.
+pub fn State.page_key(s: State) -> PageKey {
+    PageKey { page: s.page, rev: if s.doc is .Some(d) { d.page_rev(s.page) } else { 0 } }
+}

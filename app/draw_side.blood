@@ -1,0 +1,176 @@
+namespace app
+
+priv const PAD: f32 = 14.0
+
+pub fn draw_side_panel(s: State, mut v: ui.View<Msg>) {
+    let style = v.style(ui.Style { bg: .Some(color(PANEL)), clip_children: true })
+    v.col("side", ui.Box { w: .Fixed(s.side_width), h: .Fill, style }) { mut v =>
+        v.row("tabs", ui.Box { gap: 4.0, align: .Center, h: .Fixed(42.0), pad: ui.Insets.xy(PAD, 0.0) }) { mut v =>
+            for t in [(SideTab.Properties, "Properties"), (SideTab.PageText, "Page text"), (SideTab.Guides, "Guides")] {
+                button(mut v, t.1, "", t.1, Look { on: s.side_tab == t.0, height: 26.0 }, .View(.ShowTab(t.0)))
+            }
+        }
+        line(mut v, "line")
+        v.scroll("scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.col("tab", ui.Box { gap: 8.0, pad: ui.Insets.all(PAD) }) { mut v =>
+                match s.side_tab {
+                    .Properties => if s.editor is .Some(e) { draw_editor_form(s, mut v, e) } else { draw_editing_help(s, mut v) }
+                    .PageText => draw_page_text(s, mut v)
+                    .Guides => draw_guides_tab(s, mut v)
+                }
+            }
+        }
+    }
+}
+
+priv fn heading(mut v: ui.View<Msg>, text: str) { say(mut v, text, text, 13.0, TEXT, true) }
+
+priv fn note(mut v: ui.View<Msg>, key: str, text: str, ink: u32) { say(mut v, key, text, 11.5, ink) }
+
+// ------------------------------------------------------------------ Properties
+
+/// Shown when nothing is being edited: how to edit, and what new text looks like.
+priv fn draw_editing_help(s: State, mut v: ui.View<Msg>) {
+    heading(mut v, "How to edit")
+    say(mut v, "help", "• Click any text on the page to edit it.\n• Drag text to move it.\n• Use Add text, then click on the page to place new text.\n• Enter applies, Shift+Enter adds a line, Esc cancels.\n• Drag from a ruler to add a guide; dragged text snaps to guides, the page and other text.\n• Cmd+S saves the PDF.", 12.5, MUTED)
+    v.spacer("space", .Fill, .Fixed(6.0))
+    heading(mut v, "New text")
+    let n = s.new_text
+    draw_look(s, mut v, n.family.label(), n.bold, n.italic, n.color, true)
+    v.spacer("space2", .Fill, .Fixed(6.0))
+    note(mut v, "count", "${s.items.len()} editable text objects on this page", MUTED)
+}
+
+/// Font, style, size and color of the open editor or of new text.
+priv fn draw_look(s: State, mut v: ui.View<Msg>, family: str, bold: bool, italic: bool, ink: [u8; 4], styled: bool) {
+    form_row(mut v, "Font", { mut v => menu_button(mut v, "font", "", family, Look { min_width: 200.0 }, .Font) })
+    form_row(mut v, "Style", { mut v =>
+        button(mut v, "bold", "bold", "Bold", Look { on: styled && bold, enabled: styled, height: 26.0 }, .Edit(.Bold))
+        button(mut v, "italic", "italic", "Italic", Look { on: styled && italic, enabled: styled, height: 26.0 }, .Edit(.Italic))
+    })
+    form_row(mut v, "Size", { mut v => number_field(mut v, "size", "Text size", s, .TextSize, "pt", 1.0) })
+    form_row(mut v, "Color", { mut v =>
+        v.rect("sample", ui.Box { w: .Fixed(26.0), h: .Fixed(26.0), style: v.style(ui.Style { bg: .Some(text_color(ink)), radius: 5.0, border_w: 1.0, border: .Some(color(BORDER)) }) })
+        text_field(mut v, "hex", "Color, as #RRGGBB", s.field_text(.HexColor), .Fixed(84.0), { move t => .View(.Typed { field: .HexColor, text: t }) })
+        menu_button(mut v, "pick", "", "Pick", Look {}, .Color)
+    })
+}
+
+/// The open editor: text, font, size and color, plus notes on what will happen to the font.
+priv fn draw_editor_form(s: State, mut v: ui.View<Msg>, e: Editor) {
+    heading(mut v, if e.is_new() { "New text" } else { "Edit text" })
+    draw_text_area(s, mut v, e)
+    let styled = e.choice is .Pick(f) && f != .Original
+    draw_look(s, mut v, e.choice.label(), e.bold, e.italic, e.color, styled)
+    draw_font_notes(s, mut v, e)
+    v.row("buttons", ui.Box { gap: 6.0, pad: ui.Insets { left: 0.0, top: 6.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        button(mut v, "apply", "checkmark", "Apply", Look { tone: .Success }, .Edit(.Commit))
+        button(mut v, "cancel", "", "Cancel", Look {}, .Edit(.Cancel))
+        if !e.is_new() { button(mut v, "delete", "trash", "Delete", Look { tone: .Danger }, .Edit(.DeleteEdited)) }
+    }
+}
+
+/// The same text as in the box on the page.
+priv fn draw_text_area(s: State, mut v: ui.View<Msg>, e: Editor) {
+    let origin = geom.pt(9.0, 7.0)
+    let layout = layout_text(mut v, e.text, font(13.0), 18.0, s.side_width - 2.0 * PAD - 2.0 * origin.x)
+    let height = std.f32.max(layout.height(), 72.0) + 2.0 * origin.y
+    let style = v.style(ui.Style { bg: .Some(color(FIELD)), radius: 5.0, border_w: 1.0, border: .Some(color(BORDER)), clip_children: true })
+    v.stack("text", ui.Box { h: .Fixed(height), style }) { mut v =>
+        paint_text_box(mut v, e.text, layout, origin, color(TEXT), "Type text…")
+    }
+    let selecting = s.gesture is .Selecting
+    v.on_input({ move ev =>
+        if text_input(ev, layout, origin, selecting) is .Some(m) { return .Send(.Edit(m)) }
+        if ev.kind is .Up { .Send(.Pointer(.Up)) } else { .Pass }
+    })
+}
+
+/// Explain what will happen to the font.
+priv fn draw_font_notes(s: State, mut v: ui.View<Msg>, e: Editor) {
+    if e.target is .Existing(item) {
+        let kind = if item.font.is_subset() { "embedded subset" } else if item.font.embedded { "embedded" } else { "not embedded" }
+        note(mut v, "original", "Original: ${item.font.display_name()} · ${guides.fixed(item.size.to_f64(), 1)} pt · $kind", MUTED)
+        if !item.visible { note(mut v, "invisible", "Invisible text (e.g. an OCR layer): changes won't be visible on the page.", INVISIBLE) }
+        // Only these choices can lack glyphs; other fonts are covered below.
+        let keeps = e.choice == .Auto || e.choice == .Pick(.Original)
+        if keeps && s.doc is .Some(d) {
+            let choice = e.choice.for_existing(item.font, normalize(e.text.text), d.glyphs_for(item.font.name), e.bold, e.italic, s.fonts)
+            if choice.note is .Some(why) {
+                match why {
+                    .Substituted(spec) => note(mut v, "why", "⚠ The original font doesn't contain some of these characters. ${spec.label()} will be used instead.", WARN)
+                    .MayLackGlyphs => note(mut v, "why", "⚠ Some characters may not exist in the original font and could display blank.", WARN)
+                    .UnicodeFont(_) => {}
+                }
+            }
+        }
+    }
+    if e.choice is .Pick(f) && f.is_standard() && fonts.needs_unicode(e.text.text) {
+        note(mut v, "unicode", "Characters outside Western European need an embedded font; ${f.unicode_equivalent().label()} will be used.", WARN)
+    }
+}
+
+// ------------------------------------------------------------------- Page text
+
+priv fn draw_page_text(s: State, mut v: ui.View<Msg>) {
+    heading(mut v, "Text on page ${s.page + 1}")
+    v.row("buttons", ui.Box { gap: 6.0 }) { mut v =>
+        button(mut v, "copy", "doc.on.doc", "Copy", Look {}, .View(.CopyPage))
+        button(mut v, "export", "square.and.arrow.up", "Export all…", Look {}, .File(.ExportText))
+    }
+    if s.page_text.trim().is_empty() {
+        say(mut v, "none", "No text found on this page. Scanned pages contain only images.", 12.5, MUTED)
+        return
+    }
+    v.col("box", ui.Box { style: v.style(ui.Style { bg: .Some(color(FIELD)), radius: 5.0, pad: ui.Insets.all(9.0) }) }) { mut v =>
+        say(mut v, "text", s.page_text, 12.0)
+    }
+}
+
+// ---------------------------------------------------------------------- Guides
+
+priv fn draw_guides_tab(s: State, mut v: ui.View<Msg>) {
+    let g = s.guides
+    let snap = g.snap
+    check(mut v, "rulers", "Show rulers", g.show_rulers, .Guide(.ToggleRulers))
+    check(mut v, "show", "Show guides", g.show, .Guide(.ToggleGuides))
+    check(mut v, "lock", "Lock guides", g.lock, .Guide(.ToggleLock))
+    check(mut v, "snap", "Snap while moving", snap.enabled, .Guide(.ToggleSnap))
+    v.col("to", ui.Box { gap: 8.0, pad: ui.Insets { left: 20.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        check(mut v, "guides", "to guides", snap.guides, .Guide(.ToggleSnapGuides), snap.enabled)
+        check(mut v, "page", "to page edges and centre", snap.page, .Guide(.ToggleSnapPage), snap.enabled)
+        check(mut v, "text", "to other text", snap.objects, .Guide(.ToggleSnapObjects), snap.enabled)
+    }
+    form_row(mut v, "Units", { mut v => menu_button(mut v, "units", "", g.unit.label(), Look { min_width: 130.0 }, .Units) })
+    line(mut v, "line1")
+    heading(mut v, "New guide")
+    v.row("which", ui.Box { gap: 6.0 }) { mut v =>
+        for o in [guides.Orientation.Vertical, guides.Orientation.Horizontal] {
+            button(mut v, o.label(), "", o.label(), Look { on: g.new_orientation == o, height: 26.0 }, .Guide(.NewIs(o)))
+        }
+    }
+    v.row("new", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+        say(mut v, "axis", g.new_orientation.axis(), 12.5, MUTED)
+        number_field(mut v, "pos", "New guide position", s, .NewGuide, g.unit.suffix(), 1.0)
+        button(mut v, "add", "plus", "Add", Look { height: 26.0 }, .Guide(.Add))
+    }
+    line(mut v, "line2")
+    v.row("list-head", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+        say(mut v, "title", "Guides (${g.list.len()})", 13.0, TEXT, true)
+        v.spacer("gap", .Fill, .Fixed(1.0))
+        button(mut v, "clear", "", "Clear all", Look { enabled: !g.list.is_empty(), height: 26.0 }, .Guide(.Clear))
+    }
+    if g.list.is_empty() { say(mut v, "none", "No guides yet.", 12.5, MUTED) }
+    for i in 0..g.list.len() {
+        v.row_ix(i, ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            say(mut v, "axis", g.list[i].orientation.axis(), 12.5, GUIDE)
+            if g.lock {
+                say(mut v, "pos", g.unit.format(g.list[i].pos))
+            } else {
+                number_field(mut v, "pos", "${g.list[i].orientation.label()} guide position", s, .GuideAt(i), g.unit.suffix(), 1.0)
+                button(mut v, "remove", "trash", "Remove this guide", Look { compact: true, height: 24.0 }, .Guide(.Remove(i)))
+            }
+        }
+    }
+    note(mut v, "help", "• Drag from the top ruler for a horizontal guide, from the left ruler for a vertical one.\n• Drag a guide to move it; drag it back onto a ruler to remove it. Right-click a guide for more.\n• Hold Shift while dragging a guide to stop on ruler ticks.\n• When you drag text it snaps to guides, the page and other text. Hold Shift to move in a straight line, Cmd to move freely without snapping.", MUTED)
+}

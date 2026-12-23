@@ -1,0 +1,211 @@
+namespace app
+
+@derive(Eq, Show)
+pub enum ViewMsg {
+    GoTo { page: u64 }
+    NextPage
+    PreviousPage
+    FirstPage
+    LastPage
+    ZoomIn
+    ZoomOut
+    ZoomTo { zoom: f32 }
+    Fit { mode: ZoomMode }
+    /// Trackpad pinch over the page.
+    Pinch { factor: f32 }
+    ZoomSettled { seq: u64 }
+    SetTool { tool: Tool }
+    ToggleBoxes
+    ToggleThumbs
+    ToggleSide
+    ShowTab { tab: SideTab }
+    /// Open a drop-down menu hanging from `from`, or close it if it's open.
+    Popup { kind: PopupKind, from: geom.Rect }
+    ClosePopup
+    ScrollThumbs { by: f32 }
+    /// The pointer is on the edge of a panel, or drags it; `x` is in the window.
+    OverEdge { edge: Edge, x: f32 }
+    LeaveEdge
+    /// Start or stop dragging the edge under the pointer.
+    HoldEdge { held: bool }
+    /// Copy the page's text.
+    CopyPage
+    /// A single-line field got or lost the keyboard.
+    InField { inside: bool }
+    /// The text of a number or color field changed.
+    Typed { field: ValueField, text: str }
+    /// Add to a number field's value, in the unit it shows.
+    Nudge { field: ValueField, by: f32 }
+}
+
+pub fn State.on_view(mut s: State, m: ViewMsg) needs { Desk } {
+    match m {
+        .GoTo(page) => s.go_to(page)
+        .NextPage => s.go_to(s.page + 1)
+        .PreviousPage => s.go_to(if s.page > 0 { s.page - 1 } else { 0 })
+        .FirstPage => s.go_to(0)
+        .LastPage => s.go_to(s.page_count())
+        .ZoomIn => s.zoom_to(step_in(s.shown_zoom()))
+        .ZoomOut => s.zoom_to(step_out(s.shown_zoom()))
+        .ZoomTo(zoom) => {
+            s.popup = .None
+            s.zoom_to(zoom)
+        }
+        .Fit(mode) => {
+            s.popup = .None
+            s.zoom.mode = mode
+            s.zoom.settling = false
+        }
+        .Pinch(factor) => s.zoom_at_pointer(factor)
+        .ZoomSettled(seq) => {
+            if seq == s.seq { s.zoom.settling = false }
+        }
+        .SetTool(tool) => {
+            if tool == .AddText { let _ = s.commit_editor() }
+            s.tool = tool
+        }
+        .ToggleBoxes => { s.show_boxes = !s.show_boxes }
+        .ToggleThumbs => { s.show_thumbs = !s.show_thumbs }
+        .ToggleSide => { s.show_side = !s.show_side }
+        .ShowTab(tab) => {
+            s.popup = .None
+            s.show_side = true
+            s.side_tab = tab
+        }
+        .Popup { kind, from } => {
+            let again = s.popup is .Some(p) && p.kind == kind
+            s.popup = if again { .None } else { .Some(Popup { kind, from }) }
+        }
+        .ClosePopup => {
+            s.popup = .None
+            s.draft = .None
+        }
+        .ScrollThumbs(by) => { s.thumb_scroll = s.clamp_thumb_scroll(s.clamp_thumb_scroll(s.thumb_scroll) + by) }
+        .OverEdge { edge, x } => {
+            s.edge = .Some(edge)
+            if s.resizing {
+                match edge {
+                    .Thumbs => { s.thumbs_width = std.num.clamp(x, 110.0, 320.0) }
+                    .Side => { s.side_width = std.num.clamp(s.window.w - x, 240.0, 520.0) }
+                }
+            }
+        }
+        .LeaveEdge => { s.edge = .None }
+        .HoldEdge(held) => { s.resizing = held }
+        .CopyPage => {
+            s.tasks.push(.Copy(s.page_text.clone()))
+            s.say(.Ok, "Page text copied to clipboard")
+        }
+        .InField(inside) => {
+            s.in_field = inside
+            if !inside { s.draft = .None }
+        }
+        .Typed { field, text } => {
+            s.draft = .Some(Draft { field, text: text.clone() })
+            s.enter_value(field, text)
+        }
+        .Nudge { field, by } => {
+            s.draft = .None
+            if s.value_of(field) is .Some(v) { s.set_value(field, v + by) }
+        }
+    }
+}
+
+/// Show `page` (clamped to the document). Applies the open editor first.
+pub fn State.go_to(mut s: State, page: u64) needs { Desk } {
+    if s.doc.is_none() { return }
+    let count = s.page_count()
+    let target = if page < count { page } else if count > 0 { count - 1 } else { 0 }
+    if target == s.page { return }
+    let _ = s.commit_editor()
+    s.page = target
+    s.gesture = .None
+    s.scroll = geom.Point {}
+    // Keep the page's thumbnail on screen.
+    let top = target.to_f32() * THUMB_ROW
+    let y = s.clamp_thumb_scroll(s.thumb_scroll)
+    if top < y { s.thumb_scroll = top }
+    if top + THUMB_ROW > y + s.thumbs_height() { s.thumb_scroll = s.clamp_thumb_scroll(top + THUMB_ROW - s.thumbs_height()) }
+}
+
+/// The zoom of the page on screen.
+pub fn State.shown_zoom(s: State) -> f32 { if s.frame() is .Some(f) { f.zoom } else { s.zoom.value } }
+
+/// Zoom from a button or shortcut, keeping the middle of the view in place.
+priv fn State.zoom_to(mut s: State, zoom: f32) {
+    let .Some(f) = s.frame() else { return }
+    s.zoom_around(f.content.center(), { mut z => z.jump(zoom) })
+}
+
+/// Zoom from the wheel or a pinch, keeping what's under the pointer in place.
+pub fn State.zoom_at_pointer(mut s: State, factor: f32) {
+    let .Some(f) = s.frame() else { return }
+    s.seq += 1
+    s.zoom_around(s.pointer ?? f.content.center(), { mut z => z.set(f.zoom * factor) })
+}
+
+priv fn State.zoom_around(mut s: State, fixed: geom.Point, change: |mut Zoom| -> ()) {
+    let .Some(before) = s.frame() else { return }
+    let spot = before.to_display(fixed)
+    change(mut s.zoom)
+    s.scroll = geom.Point {}
+    let .Some(after) = s.frame() else { return }
+    s.scroll = clamp_scroll(after.to_view(spot).sub(fixed), after.max_scroll)
+}
+
+pub fn State.scroll_by(mut s: State, dx: f32, dy: f32) {
+    let .Some(f) = s.frame() else { return }
+    s.scroll = clamp_scroll(clamp_scroll(s.scroll, f.max_scroll).add(geom.pt(dx, dy)), f.max_scroll)
+}
+
+// ---------------------------------------------------------------- value fields
+
+/// A field's value, in the unit it shows. `None` for colors and missing guides.
+priv fn State.value_of(s: State, field: ValueField) -> Option<f32> {
+    let u = s.guides.unit
+    match field {
+        .PageNumber => .Some((s.page + 1).to_f32())
+        .TextSize => .Some(if s.editor is .Some(e) { e.size } else { s.new_text.size })
+        .NewGuide => .Some(u.from_points(s.guides.new_pos))
+        .GuideAt(i) => if i < s.guides.list.len() { .Some(u.from_points(s.guides.list[i].pos)) } else { .None }
+        .HexColor => .None
+    }
+}
+
+/// What a field shows: the text being typed in it, or its value.
+pub fn State.field_text(s: State, field: ValueField) -> str {
+    if s.draft is .Some(d) && d.field == field { return d.text.clone() }
+    match field {
+        .PageNumber => "${s.page + 1}"
+        .HexColor => hex_color(if s.editor is .Some(e) { e.color } else { s.new_text.color })
+        .TextSize => guides.fixed((s.value_of(field) ?? 0.0).to_f64(), 1)
+        _ => guides.fixed((s.value_of(field) ?? 0.0).to_f64(), s.guides.unit.decimals())
+    }
+}
+
+/// Use typed text as the field's value, once it makes sense.
+priv fn State.enter_value(mut s: State, field: ValueField, text: str) needs { Desk } {
+    if field == .HexColor {
+        if parse_color(text) is .Some(c) { s.set_color(c) }
+        return
+    }
+    let v = std.num.parse_f64(text.trim().replace(",", ".")) catch { std.Malformed { .. } => { return } }
+    let smallest: f64 = match field {
+        .PageNumber => 1.0
+        .TextSize => MIN_TEXT_SIZE.to_f64()
+        _ => -std.f64.INFINITY
+    }
+    // "1" on the way to "12" is not a size yet.
+    if v >= smallest { s.set_value(field, v.to_f32()) }
+}
+
+priv fn State.set_value(mut s: State, field: ValueField, v: f32) needs { Desk } {
+    let points = s.guides.unit.to_points(v)
+    match field {
+        .PageNumber => { if v >= 1.0 { s.go_to(v.to_u64() - 1) } }
+        .TextSize => s.set_size(round1(v))
+        .NewGuide => { s.guides.new_pos = points }
+        .GuideAt(i) => { if i < s.guides.list.len() { s.guides.list[i].pos = points } }
+        .HexColor => {}
+    }
+}

@@ -1,0 +1,202 @@
+namespace app
+
+pub enum EditMsg {
+    Undo
+    Redo
+    /// Apply the open editor.
+    Commit
+    /// Close the editor without applying it.
+    Cancel
+    /// Close what's open: a menu, the editor, the Add text tool or the Find window.
+    Escape
+    /// Delete the text object being edited.
+    DeleteEdited
+
+    // The open editor's text box.
+    Type { text: str }
+    Compose { text: str }
+    Key { key: ui.KeyIn, mods: ui.Mods }
+    /// Pointer pressed (`clicks` times) or dragged to byte offset `at`.
+    Caret { at: u64, extend: bool, clicks: u32 }
+    SelectAll
+    Copy
+    Cut
+    Paste
+    UndoTyping
+    RedoTyping
+
+    // The Properties tab: the open editor, or else the defaults for new text.
+    PickFont { choice: fonts.Choice }
+    Bold
+    Italic
+    PickColor { color: [u8; 4] }
+}
+
+pub fn State.on_edit(mut s: State, move m: EditMsg) needs { Desk } {
+    match move m {
+        .Undo => s.step_history(false)
+        .Redo => s.step_history(true)
+        .Commit => {
+            let _ = s.commit_editor()
+        }
+        .Cancel => { s.editor = .None }
+        .Escape => {
+            if s.popup.is_some() {
+                s.popup = .None
+            } else if s.editor.is_some() {
+                s.editor = .None
+            } else if s.tool == .AddText {
+                s.tool = .Select
+            } else {
+                s.find.open = false
+            }
+        }
+        .DeleteEdited => {
+            if s.editor.take() is .Some(e) && e.existing_index() is .Some(index) {
+                let _ = s.apply(.Delete(document.DeleteObject { page: e.page, index }), .Some("Text deleted"))
+            }
+        }
+        .Type(text) => s.with_text({ mut b =>
+            b.composing = ""
+            b.insert(text.replace("\r\n", "\n").replace("\r", "\n"))
+        })
+        .Compose(text) => s.with_text({ mut b => b.composing = text.clone() })
+        .Key { key, mods } => s.with_text({ mut b =>
+            let _ = b.key(key, mods)
+        })
+        .Caret { at, extend, clicks } => {
+            if !extend { s.gesture = .Selecting }
+            s.with_text({ mut b =>
+                if clicks == 2 { b.select_word(at) } else if clicks > 2 { b.select_all() } else { b.place(at, extend) }
+            })
+        }
+        .SelectAll => s.with_text({ mut b => b.select_all() })
+        .Copy => s.copy_selection()
+        .Cut => {
+            s.copy_selection()
+            s.with_text({ mut b => b.insert("") })
+        }
+        .Paste => s.tasks.push(.Paste)
+        .UndoTyping => s.with_text({ mut b => b.undo() })
+        .RedoTyping => s.with_text({ mut b => b.redo() })
+        .PickFont(choice) => {
+            s.popup = .None
+            if s.editor.is_none() { s.new_text.family = choice.new_text_family() }
+            s.with_editor({ mut e => e.choice = choice })
+        }
+        .Bold => {
+            if s.editor.is_none() { s.new_text.bold = !s.new_text.bold }
+            s.with_editor({ mut e => e.bold = !e.bold })
+        }
+        .Italic => {
+            if s.editor.is_none() { s.new_text.italic = !s.new_text.italic }
+            s.with_editor({ mut e => e.italic = !e.italic })
+        }
+        .PickColor(color) => {
+            s.popup = .None
+            s.draft = .None
+            s.set_color(color)
+        }
+    }
+}
+
+/// Change the open editor, if there is one.
+priv fn State.with_editor(mut s: State, change: |mut Editor| -> ()) {
+    if move s.editor.take() is .Some(e) {
+        change(mut e)
+        s.editor = .Some(move e)
+    }
+}
+
+priv fn State.with_text(mut s: State, change: |mut TextBox| -> ()) { s.with_editor({ mut e => change(mut e.text) }) }
+
+pub fn State.set_size(mut s: State, size: f32) {
+    let v = std.num.clamp(size, MIN_TEXT_SIZE, MAX_TEXT_SIZE)
+    if s.editor.is_none() { s.new_text.size = v }
+    s.with_editor({ mut e => e.size = v })
+}
+
+pub fn State.set_color(mut s: State, color: [u8; 4]) {
+    if s.editor.is_none() { s.new_text.color = color }
+    s.with_editor({ mut e => e.color = color })
+}
+
+priv fn State.copy_selection(mut s: State) {
+    if s.editor is .Some(e) {
+        let text = e.text.selected()
+        if !text.is_empty() { s.tasks.push(.Copy(text)) }
+    }
+}
+
+priv fn State.step_history(mut s: State, forward: bool) needs { Desk } {
+    s.editor = .None
+    let .Some(d) = s.doc.take() else { return }
+    let result = try { if forward { d.redo()? } else { d.undo()? } }
+    s.doc = .Some(move d)
+    let (done, failed) = if forward { ("Redone", "Redo failed") } else { ("Undone", "Undo failed") }
+    if result is .Err(e) { s.say(.Error, "$failed: ${e.message}") } else { s.say(.Info, done) }
+}
+
+/// Apply an op and report the result. A `note` is shown as a warning. Returns true on success.
+pub fn State.apply(mut s: State, move op: document.Op, move note: Option<str>) -> bool needs { Desk } {
+    let (kind, text) = if note is .Some(n) { (StatusKind.Warn, n) } else { (StatusKind.Ok, "Change applied") }
+    s.apply_saying(move op, kind, text)
+}
+
+/// Apply an op, and say `done` if it worked. Returns true on success.
+pub fn State.apply_saying(mut s: State, move op: document.Op, kind: StatusKind, done: str) -> bool needs { Desk } {
+    let .Some(d) = s.doc.take() else { return false }
+    let result = try {
+        let spills = d.has_side_effects(op)?
+        d.apply(move op)?
+        spills
+    }
+    s.doc = .Some(move d)
+    if result is .Err(e) {
+        s.say(.Error, "Edit failed: ${e.message}")
+        return false
+    }
+    if result is .Ok(spills) && spills {
+        s.say(.Warn, "$done. Something else on the page changed too: look it over, or undo")
+    } else {
+        s.say(kind, done)
+    }
+    true
+}
+
+/// Open the editor on text object number `at` of `items`, applying the one that's open.
+pub fn State.start_edit(mut s: State, at: u64) needs { Desk } {
+    let item = s.items[at].clone()
+    if s.commit_editor() {
+        // Indices may have shifted; only continue if the object is unchanged.
+        s.read_items()
+        let same = false
+        for i in s.items {
+            if i.index == item.index && i.text == item.text { same = true }
+        }
+        if !same { return }
+    }
+    s.editor = .Some(Editor.existing(s.page, move item))
+    s.side_tab = .Properties
+    s.focus = .Some(viewer_id())
+}
+
+/// Open the editor for new text with its top-left corner at `at`, in page points.
+pub fn State.start_new(mut s: State, at: geom.Point) needs { Desk } {
+    let _ = s.commit_editor()
+    s.editor = .Some(Editor.new_text(s.page, at, s.new_text))
+    s.side_tab = .Properties
+    s.focus = .Some(viewer_id())
+}
+
+/// Apply the open editor (if any) and close it. Returns true when the document changed.
+/// Called before anything that could make the edit stale (navigating, searching, saving...),
+/// so a pending edit is never lost.
+pub fn State.commit_editor(mut s: State) -> bool needs { Desk } {
+    let .Some(e) = s.editor.take() else { return false }
+    let .Some(d) = s.doc else { return false }
+    let seen = if e.target is .Existing(item) { d.glyphs_for(item.font.name) } else { fonts.Glyphs.new() }
+    let .Some(change) = e.change(seen, s.fonts) else { return false }
+    if e.is_new() { s.new_text = e.as_new_text() }
+    s.apply(change.op, change.note)
+}

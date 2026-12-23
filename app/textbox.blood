@@ -1,0 +1,187 @@
+namespace app
+
+/// A small multi-line text box: its text, caret and selection. The UI toolkit's own fields
+/// are single-line. Drawing it and finding the caret under the pointer is in `draw_text.blood`.
+///
+/// `caret` and `anchor` are byte offsets on character boundaries; the selection is between them.
+pub struct TextBox {
+    pub text: str = ""
+    pub caret: u64 = 0
+    pub anchor: u64 = 0
+    /// Text an input method is still composing (for example a dead-key accent), shown at the caret.
+    pub composing: str = ""
+    past: Vec<Past> = []
+    future: Vec<Past> = []
+    /// Where the last typed character ended: typing on from there is undone in one step.
+    typed_to: Option<u64> = .None
+}
+
+/// The text box before a change.
+struct Past {
+    text: str
+    caret: u64
+}
+
+pub fn TextBox.of(text: str) -> TextBox { TextBox { text: text.clone(), caret: text.len(), anchor: text.len() } }
+
+@derive(Copy, Eq, Show)
+pub struct Selection {
+    pub from: u64
+    pub to: u64
+}
+
+pub fn TextBox.selection(b: TextBox) -> Selection {
+    Selection { from: std.num.min(b.caret, b.anchor), to: std.num.max(b.caret, b.anchor) }
+}
+
+pub fn TextBox.selected(b: TextBox) -> str {
+    let s = b.selection()
+    b.text[s.from..s.to].clone()
+}
+
+pub fn TextBox.select_all(mut b: TextBox) {
+    b.anchor = 0
+    b.caret = b.text.len()
+}
+
+/// Replace the selection with `s` and put the caret after it.
+pub fn TextBox.insert(mut b: TextBox, s: str) {
+    let at = b.selection()
+    if at.from == at.to && s.is_empty() { return }
+    let is_letter = at.from == at.to && s.len() <= 4 && s.trim().char_count() == 1
+    let runs_on = is_letter && b.typed_to is .Some(end) && end == at.from
+    if !runs_on { b.past.push(Past { text: b.text.clone(), caret: b.caret }) }
+    b.future = []
+    b.typed_to = if is_letter { .Some(at.from + s.len()) } else { .None }
+    b.text = "${b.text[0..at.from]}$s${b.text[at.to..b.text.len()]}"
+    b.caret = at.from + s.len()
+    b.anchor = b.caret
+}
+
+pub fn TextBox.undo(mut b: TextBox) {
+    let last = b.past.pop() catch { std.NotFound { .. } => { return } }
+    b.future.push(Past { text: b.text.clone(), caret: b.caret })
+    b.restore(last)
+}
+
+pub fn TextBox.redo(mut b: TextBox) {
+    let next = b.future.pop() catch { std.NotFound { .. } => { return } }
+    b.past.push(Past { text: b.text.clone(), caret: b.caret })
+    b.restore(next)
+}
+
+priv fn TextBox.restore(mut b: TextBox, p: Past) {
+    b.text = p.text.clone()
+    b.caret = p.caret
+    b.anchor = p.caret
+    b.typed_to = .None
+}
+
+/// Move the caret to `at`; keep the other end of the selection when `extend`.
+pub fn TextBox.place(mut b: TextBox, at: u64, extend: bool) {
+    b.caret = b.text.floor_char_boundary(std.num.min(at, b.text.len()))
+    if !extend { b.anchor = b.caret }
+}
+
+pub fn TextBox.select_word(mut b: TextBox, at: u64) {
+    let i = std.num.min(at, b.text.len())
+    b.anchor = i
+    while b.anchor > 0 && is_word(b.text.byte(b.anchor - 1)) { b.anchor -= 1 }
+    b.caret = i
+    while b.caret < b.text.len() && is_word(b.text.byte(b.caret)) { b.caret += 1 }
+}
+
+/// Handle an editing key. Returns false for keys the text box has no use for.
+pub fn TextBox.key(mut b: TextBox, key: ui.KeyIn, mods: ui.Mods) -> bool {
+    let end = b.text.len()
+    match key {
+        .Left => {
+            let s = b.selection()
+            let at = if mods.cmd { line_start(b.text, b.caret) } else if mods.opt { word_left(b.text, b.caret) } else if s.from != s.to && !mods.shift { s.from } else { before(b.text, b.caret) }
+            b.place(at, mods.shift)
+        }
+        .Right => {
+            let s = b.selection()
+            let at = if mods.cmd { line_end(b.text, b.caret) } else if mods.opt { word_right(b.text, b.caret) } else if s.from != s.to && !mods.shift { s.to } else { after(b.text, b.caret) }
+            b.place(at, mods.shift)
+        }
+        .Up => b.place(if mods.cmd { 0 } else { line_above(b.text, b.caret) }, mods.shift)
+        .Down => b.place(if mods.cmd { end } else { line_below(b.text, b.caret) }, mods.shift)
+        .Home => b.place(line_start(b.text, b.caret), mods.shift)
+        .End => b.place(line_end(b.text, b.caret), mods.shift)
+        .Backspace => {
+            if b.caret == b.anchor { b.anchor = if mods.cmd { line_start(b.text, b.caret) } else if mods.opt { word_left(b.text, b.caret) } else { before(b.text, b.caret) } }
+            b.insert("")
+        }
+        .Delete => {
+            if b.caret == b.anchor { b.anchor = if mods.opt { word_right(b.text, b.caret) } else { after(b.text, b.caret) } }
+            b.insert("")
+        }
+        _ => { return false }
+    }
+    true
+}
+
+// ------------------------------------------------------------------- positions
+
+/// Start of the character before `i`.
+priv fn before(s: str, i: u64) -> u64 { if i == 0 { 0 } else { s.floor_char_boundary(i - 1) } }
+
+/// End of the character at `i`.
+priv fn after(s: str, i: u64) -> u64 {
+    let j = std.num.min(i + 1, s.len())
+    while !s.is_char_boundary(j) { j += 1 }
+    j
+}
+
+/// Letters, digits and everything outside ASCII.
+priv fn is_word(c: u8) -> bool {
+    c >= 0x80 || (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_'
+}
+
+priv fn word_left(s: str, from: u64) -> u64 {
+    let i = from
+    while i > 0 && !is_word(s.byte(i - 1)) { i -= 1 }
+    while i > 0 && is_word(s.byte(i - 1)) { i -= 1 }
+    i
+}
+
+priv fn word_right(s: str, from: u64) -> u64 {
+    let i = from
+    while i < s.len() && !is_word(s.byte(i)) { i += 1 }
+    while i < s.len() && is_word(s.byte(i)) { i += 1 }
+    i
+}
+
+pub fn line_start(s: str, i: u64) -> u64 {
+    let at = i
+    while at > 0 && s.byte(at - 1) != '\n' { at -= 1 }
+    at
+}
+
+pub fn line_end(s: str, i: u64) -> u64 {
+    let at = i
+    while at < s.len() && s.byte(at) != '\n' { at += 1 }
+    at
+}
+
+/// The same distance into the line starting at `line` as `i` is into its own line.
+priv fn same_column(s: str, i: u64, line: u64) -> u64 {
+    let chars = s[line_start(s, i)..i].char_count()
+    let at = line
+    while chars > 0 && at < s.len() && s.byte(at) != '\n' {
+        at = after(s, at)
+        chars -= 1
+    }
+    at
+}
+
+priv fn line_above(s: str, i: u64) -> u64 {
+    let start = line_start(s, i)
+    if start == 0 { 0 } else { same_column(s, i, line_start(s, start - 1)) }
+}
+
+priv fn line_below(s: str, i: u64) -> u64 {
+    let end = line_end(s, i)
+    if end == s.len() { end } else { same_column(s, i, end + 1) }
+}

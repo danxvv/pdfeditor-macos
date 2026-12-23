@@ -1,0 +1,98 @@
+namespace document
+
+/// A one-page PDF drawn by `content`. Its font F1 is Helvetica. A1 and A2 are two subsets of an
+/// embedded Arial, and byte 33 is `!` in A1 but `€` in A2. Without a cross-reference table,
+/// PDFium finds the objects by itself.
+priv fn page_with(content: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let arial = std.sys.Fs.read("/System/Library/Fonts/Supplemental/Arial.ttf")?
+    let b = std.bytes.Bytes.new()
+    b.push_str("%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n")
+    b.push_str("2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n")
+    b.push_str("3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 600 842]/Contents 4 0 R/Resources")
+    b.push_str("<</Font<</F1 5 0 R/A1 6 0 R/A2 7 0 R>>/Shading<</S 12 0 R>>>>>>endobj\n")
+    b.push_str("4 0 obj<</Length ${content.len()}>>stream\n$content\nendstream endobj\n")
+    b.push_str("5 0 obj<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>endobj\n")
+    b.push_str("6 0 obj<</Type/Font/Subtype/TrueType/BaseFont /AAAAAA+ArialMT/FontDescriptor 8 0 R")
+    b.push_str("/Encoding/WinAnsiEncoding>>endobj\n")
+    b.push_str("7 0 obj<</Type/Font/Subtype/TrueType/BaseFont/AAAAAB+ArialMT/FontDescriptor 9 0 R")
+    b.push_str("/Encoding<</BaseEncoding/WinAnsiEncoding/Differences[33/Euro]>>>>endobj\n")
+    b.push_str("8 0 obj<</Type/FontDescriptor/FontName/AAAAAA+ArialMT/Flags 32/FontFile2 10 0 R>>endobj\n")
+    b.push_str("9 0 obj<</Type/FontDescriptor/FontName/AAAAAB+ArialMT/Flags 32/FontFile2 10 0 R>>endobj\n")
+    b.push_str("10 0 obj<</Length ${arial.len()}>>stream\n")
+    b.push_bytes(arial)
+    b.push_str("\nendstream endobj\n")
+    b.push_str("12 0 obj<</ShadingType 2/ColorSpace/DeviceRGB/Coords[0 0 600 0]/Function 13 0 R>>endobj\n")
+    b.push_str("13 0 obj<</FunctionType 2/Domain[0 1]/C0[1 0 0]/C1[0 0 1]/N 1>>endobj\n")
+    b.push_str("trailer<</Root 1 0 R>>\n")
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv const EDIT_ME: str = "BT /F1 24 Tf 50 700 Td (Edit me) Tj ET\n"
+
+priv fn has_text(file: [u8], text: str) -> bool { std.bytes.find(file, 0, file.len(), text) < file.len() }
+
+test "an edit keeps the fonts and colors of the rest of the page" {
+    provide { std.sys.Host, pdfium.sys.Pdfium, pdfium.sys.CHeap } {
+        pdfium.init()
+        let content = EDIT_ME.clone()
+        content.push("BT /A1 20 Tf 50 600 Td (Price!) Tj ET\n")
+        content.push("0.9 0.2 0 0 k 0 1 1 0 K BT /A2 20 Tf 50 560 Td (!) Tj ET\n")
+        content.push("6 w 50 500 m 300 500 l S\n")
+        let d = EditorDoc.open(page_with(content)?, .None, .None)?
+        let items = d.text_items(0)?
+        assert items.len() == 3
+        assert items[1].text == "Price!" && items[2].text == "€"
+        let color = items[2].color
+        assert color[2] > 150 && color[0] < 100
+        // The subsets are kept apart, under the same name for the user.
+        assert items[1].font.is_subset() && items[1].font.display_name() == "ArialMT"
+        assert !d.glyphs_for(items[1].font.name).has(0x20AC)
+
+        let op = retext(0, items[0].index, "Edited", fonts.ORIGINAL)
+        assert !d.has_side_effects(op)?
+        d.apply(move op)?
+        assert texts(mut d, 0)? == "Edited | Price! | €"
+        let after = d.text_items(0)?
+        assert after[2].color == color
+        // The line is still red.
+        let r = d.render(0, 1.0, 2000)?
+        let i = ((842 - 500) * r.width + 100) * 4
+        assert r.rgba[i] > 150 && r.rgba[i + 1] < 90
+
+        // The saved file has its font names back.
+        let dir = std.r#test.TempDir.with_prefix("pdf_editor")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "out.pdf")
+        d.save_to(path)?
+        let saved = std.sys.Fs.read(path)?
+        assert has_text(saved, "/BaseFont/AAAAAB+ArialMT") && !has_text(saved, "~ArialMT")
+        let back = EditorDoc.open(move saved, .None, .None)?
+        assert texts(mut back, 0)? == "Edited | Price! | €"
+        back.close()
+        d.close()
+    }
+}
+
+test "side effects of an edit are noticed" {
+    provide { std.sys.Host, pdfium.sys.Pdfium, pdfium.sys.CHeap } {
+        pdfium.init()
+        let losses = [
+            "BT 20 Tw /F1 24 Tf 50 600 Td (a b c d) Tj ET",
+            "q 50 400 200 100 re W n /S sh Q",
+        ]
+        for loss in losses {
+            let d = EditorDoc.open(page_with("$EDIT_ME$loss")?, .None, .None)?
+            let hello = find(mut d, 0, "Edit me")?
+            let shift: Op = .Move(MoveObject { page: 0, index: hello.index, dx: 5.0, dy: 0.0 })
+            assert d.has_side_effects(shift)?
+            // New text goes into content of its own.
+            assert !d.has_side_effects(.Add(AddText { page: 0, x: 9.0, y: 9.0, text: "x", font: fonts.Spec { family: .Times }, size: 9.0, color: [0, 0, 0, 255] }))?
+            d.apply(shift.clone())?
+            // The page has been rewritten now, so another edit loses nothing.
+            assert !d.has_side_effects(shift)?
+            d.undo()?
+            assert d.has_side_effects(shift)?
+            d.close()
+        }
+    }
+}

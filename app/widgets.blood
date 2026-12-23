@@ -1,0 +1,153 @@
+namespace app
+
+@derive(Copy, Eq)
+pub enum Tone { Plain, Accent, Success, Danger }
+
+/// How a button looks.
+@derive(Copy)
+pub struct Look {
+    pub tone: Tone = .Plain
+    pub enabled: bool = true
+    /// Switched on.
+    pub on: bool = false
+    pub height: f32 = 28.0
+    /// At least this wide.
+    pub min_width: f32 = 0.0
+    /// Show the icon only.
+    pub compact: bool = false
+    /// End with a "there's a menu here" arrow.
+    pub arrow: bool = false
+}
+
+priv const LABEL_PT: f32 = 12.5
+priv const ICON: f32 = 16.0
+
+pub fn font(size: f32, bold: bool = false) -> ui.Font { ui.Font.sized(size, if bold { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }) }
+
+/// A text button with an optional SF Symbol in front.
+pub fn button(mut v: ui.View<Msg>, key: str, symbol: str, label: str, look: Look, move msg: Msg) {
+    draw_button(mut v, key, symbol, label, look, move msg, .None)
+}
+
+/// A button that opens a drop-down menu under itself.
+pub fn menu_button(mut v: ui.View<Msg>, key: str, symbol: str, label: str, look: Look, kind: PopupKind) {
+    let with_arrow = look
+    with_arrow.arrow = true
+    // Pressed from the keyboard, the menu opens in the corner.
+    draw_button(mut v, key, symbol, label, with_arrow, .View(.Popup { kind, from: geom.Rect {} }), .Some(kind))
+}
+
+/// `opens`: the menu that opens under the button when it's pressed.
+priv fn draw_button(mut v: ui.View<Msg>, key: str, symbol: str, label: str, look: Look, move msg: Msg, opens: Option<PopupKind>) {
+    let shown = if look.compact { "" } else { label.clone() }
+    let f = ui.Font.sized(LABEL_PT, ui.FACE_MEDIUM)
+    let icon_room: f32 = if symbol.is_empty() { 0.0 } else { ICON + if shown.is_empty() { 0.0 } else { 5.0 } }
+    let arrow_room: f32 = if look.arrow { 14.0 } else { 0.0 }
+    let text_width = if shown.is_empty() { 0.0 } else { v.measure_text(shown, f).ceil() + 1.0 }
+    let width = std.f32.max(9.0 + icon_room + text_width + arrow_room + 9.0, look.min_width)
+    let (bg, ink) = match look.tone {
+        .Plain => if look.on { (ACCENT, WHITE) } else { (BUTTON, TEXT) }
+        .Accent => (ACCENT, WHITE)
+        .Success => (SUCCESS, ON_SUCCESS)
+        .Danger => (BUTTON, DANGER)
+    }
+    let faded: f32 = if look.enabled { 1.0 } else { 0.4 }
+    v.stack(key, ui.Box { w: .Fixed(width), h: .Fixed(look.height), style: v.style(ui.Style { opacity: faded }) }) { mut v =>
+        let base = color(bg, if look.on { 0.75 } else { 1.0 })
+        // Leave room for one line only: with room for two, the label isn't centred.
+        let over = std.f32.max((look.height - 18.0) / 2.0, 0.0)
+        let style = ui.Style { font: f, radius: 6.0, bg: .Some(base), color: .Some(color(ink)), pad: ui.Insets { left: 9.0 + icon_room, top: over, right: 9.0 + arrow_room, bottom: over } }
+        if look.enabled {
+            style.focus_for = v.scope_id().child("action")
+            style.hover_bg = .Some(ui.Color.mix_srgb(base, color(WHITE), 0.1))
+            style.pressed_bg = .Some(ui.Color.mix_srgb(base, color(BLACK), 0.2))
+            v.button_box("action", shown, .Fill, .Fill, v.style(style), move msg)
+            if opens is .Some(kind) {
+                v.on_drag({ e =>
+                    if e.kind == .Start { .Some(.View(.Popup { kind, from: geom.rect(e.rect.x, e.rect.y, e.rect.x + e.rect.w, e.rect.y + e.rect.h) })) } else { .None }
+                })
+            }
+            v.describe(if look.on { ui.SELECTED } else { 0 }, label)
+        } else {
+            v.row("off", ui.Box { h: .Fill, align: .Center, style: v.style(style) }) { mut v =>
+                v.text("label", shown, v.style(ui.Style { font: f, color: .Some(color(ink)) }))
+            }
+        }
+        if !symbol.is_empty() || look.arrow {
+            v.row("icons", ui.Box { h: .Fill, align: .Center, pad: ui.Insets.xy(9.0, 0.0) }) { mut v =>
+                v.decorative()
+                if !symbol.is_empty() { v.system_symbol("icon", symbol, ICON, 13.0, ui.FACE_MEDIUM, .Color(color(ink))) }
+                v.spacer("gap", .Fill, .Fill)
+                if look.arrow { v.system_symbol("arrow", "chevron.down", 9.0, 8.0, ui.FACE_SEMIBOLD, .Color(color(ink))) }
+            }
+        }
+    }
+}
+
+/// Words, in one line or wrapped to the container.
+pub fn say(mut v: ui.View<Msg>, key: str, text: str, size: f32 = 12.5, ink: u32 = TEXT, bold: bool = false) {
+    v.text(key, text, v.style(ui.Style { font: font(size, bold), color: .Some(color(ink)) }))
+}
+
+pub fn check(mut v: ui.View<Msg>, key: str, label: str, on: bool, move msg: Msg, enabled: bool = true) {
+    let faded: f32 = if enabled { 1.0 } else { 0.4 }
+    v.stack(key, ui.Box { h: .Fixed(24.0), style: v.style(ui.Style { opacity: faded }) }) { mut v =>
+        let style = ui.Style { font: font(12.5), color: .Some(color(TEXT)), bg: .Some(ui.Color.clear()), radius: 5.0, pad: ui.Insets { left: 25.0, top: 3.0, right: 6.0, bottom: 3.0 } }
+        if enabled {
+            style.focus_for = v.scope_id().child("action")
+            style.hover_bg = .Some(color(WHITE, 0.06))
+            v.button_box("action", label, .Fill, .Fill, v.style(style), move msg)
+            v.describe(if on { ui.SELECTED } else { 0 }, label)
+        } else {
+            v.row("off", ui.Box { h: .Fill, align: .Center, style: v.style(style) }) { mut v => say(mut v, "label", label) }
+        }
+        v.row("mark", ui.Box { h: .Fill, align: .Center, pad: ui.Insets.xy(3.0, 0.0) }) { mut v =>
+            v.decorative()
+            let square = ui.Style { bg: .Some(color(if on { ACCENT } else { FIELD })), radius: 4.0, border_w: 1.0, border: .Some(color(if on { ACCENT } else { BORDER })) }
+            v.row("square", ui.Box { w: .Fixed(16.0), h: .Fixed(16.0), align: .Center, justify: .Center, style: v.style(square) }) { mut v =>
+                if on { v.system_symbol("tick", "checkmark", 11.0, 9.0, ui.FACE_SEMIBOLD, .Color(color(WHITE))) }
+            }
+        }
+    }
+}
+
+/// A single-line text field. While it's empty it shows its label.
+pub fn text_field(mut v: ui.View<Msg>, key: str, label: str, value: str, width: ui.Sizing, send: |move str| -> Msg) {
+    let style = v.style(ui.Style {
+        font: font(12.5), color: .Some(color(if value.is_empty() { MUTED } else { TEXT })), bg: .Some(color(FIELD)), radius: 5.0, pad: ui.Insets.xy(8.0, 4.0)
+        border_w: 1.0, border: .Some(color(BORDER)), focus_for: v.scope_id().child(key)
+    })
+    v.field(key, label, value, ui.FieldSpec { w: width, h: .Fixed(26.0), font: .Some(font(12.5)), style }, { move t => send(move t) })
+    v.on_input({ move e =>
+        match e.kind {
+            .Focus => .Send(.View(.InField(true)))
+            .Blur => .Send(.View(.InField(false)))
+            _ => .Pass
+        }
+    })
+}
+
+/// A field for a number: type it, press Up or Down, or use its two buttons.
+pub fn number_field(mut v: ui.View<Msg>, key: str, label: str, s: State, field: ValueField, suffix: str, step: f32) {
+    v.row(key, ui.Box { w: .Hug, gap: 4.0, align: .Center }) { mut v =>
+        text_field(mut v, "value", label, s.field_text(field), .Fixed(64.0), { move t => .View(.Typed { field, text: t }) })
+        v.on_key(.Up, ui.Mods {}, .View(.Nudge { field, by: step }))
+        v.on_key(.Down, ui.Mods {}, .View(.Nudge { field, by: -step }))
+        v.on_key(.Enter, ui.Mods {}, .View(.InField(false)))
+        say(mut v, "unit", suffix, 12.0, MUTED)
+        button(mut v, "less", "minus", "$label: less", Look { compact: true, height: 24.0 }, .View(.Nudge { field, by: -step }))
+        button(mut v, "more", "plus", "$label: more", Look { compact: true, height: 24.0 }, .View(.Nudge { field, by: step }))
+    }
+}
+
+pub fn line(mut v: ui.View<Msg>, key: str) {
+    v.rect(key, ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(color(BORDER, 0.6)) }) })
+}
+
+/// A labelled row of a form.
+pub fn form_row(mut v: ui.View<Msg>, label: str, body: |mut ui.View<Msg>| -> ()) {
+    v.row(label, ui.Box { gap: 8.0, align: .Center, min_h: 28.0 }) { mut v =>
+        v.row("name", ui.Box { w: .Fixed(44.0) }) { mut v => say(mut v, "label", label, 12.5, MUTED) }
+        body(mut v)
+    }
+}

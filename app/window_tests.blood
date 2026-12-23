@@ -1,0 +1,236 @@
+namespace app
+
+// The window driven the way the system does it: pointer and key events in, messages and
+// drawing out. Runs without a screen.
+
+// Host event kinds and key codes (the toolkit's host interface).
+priv const EV_MOVE: u32 = 3
+priv const EV_DOWN: u32 = 4
+priv const EV_UP: u32 = 5
+priv const EV_SCROLL: u32 = 6
+priv const EV_KEY: u32 = 7
+priv const EV_TEXT: u32 = 8
+priv const KEY_ENTER: i32 = 13
+priv const KEY_ESCAPE: i32 = 27
+priv const KEY_BACKSPACE: i32 = 127
+priv const KEY_HOME: i32 = 63273
+priv const KEY_PAGE_DOWN: i32 = 63277
+priv const HOLD_CMD: u32 = 1
+
+struct Bench {
+    r: ui.app.Runner<Win, Msg>
+    s: State
+}
+
+/// A window with the sample open at 100 %.
+priv fn Bench.open(folder: str) -> Bench needs { Desk, ui.WindowHost } fails { pdfium.Error, std.sys.IoError } {
+    let b = Bench { r: ui.app.Runner.open_headless(), s: open_sample(folder)? }
+    b.r.set_idle_wait_ms(1)
+    // `open_sample` made up the image and the window's size.
+    b.s.image = .None
+    b.s.window = ui.WindowInfo {}
+    b.settle()
+    b
+}
+
+priv fn Bench.settle(mut b: Bench) needs { Desk, ui.WindowHost } {
+    for _ in 0..6 { let _ = turn(mut b.r, mut b.s, .None) }
+}
+
+priv fn Bench.post(mut b: Bench, kind: u32, mods: u32, x: i32, y: i32) needs { Desk, ui.WindowHost } {
+    let _ = b.r.with_window(.Main, { mut w => { let _ = w.post_event(kind, mods, x, y) } })
+    let _ = turn(mut b.r, mut b.s, .None)
+    let _ = turn(mut b.r, mut b.s, .None)
+}
+
+/// Pointer event at a window position.
+priv fn Bench.pointer(mut b: Bench, kind: u32, at: geom.Point) needs { Desk, ui.WindowHost } {
+    b.post(kind, 0, (at.x * 16.0).round().to_i32(), (at.y * 16.0).round().to_i32())
+}
+
+priv fn Bench.click(mut b: Bench, at: geom.Point) needs { Desk, ui.WindowHost } {
+    b.pointer(EV_MOVE, at)
+    b.pointer(EV_DOWN, at)
+    b.pointer(EV_UP, at)
+}
+
+priv fn Bench.type_text(mut b: Bench, text: str) needs { Desk, ui.WindowHost } {
+    for c in text.chars() {
+        let code: u32 = c
+        b.post(EV_TEXT, 0, 0, code.to_i32())
+    }
+}
+
+/// Window position of the middle of the text object that says `text`.
+priv fn Bench.item(b: Bench, text: str) -> geom.Point {
+    let view = b.s.viewer_rect()
+    middle_of(b.s, text).add(geom.pt(view.left, view.top))
+}
+
+priv fn Bench.shot(mut b: Bench, name: str) needs { Desk, ui.WindowHost, std.sys.Env } {
+    let .Some(dir) = std.sys.Env.var("PDF_EDITOR_SHOTS") else { return }
+    b.settle()
+    let _ = b.r.with_window(.Main, { mut w => { let _ = w.screenshot("$dir/$name.png") } })
+    b.settle()
+}
+
+/// Drag with the left button, in small steps like a hand does.
+priv fn Bench.drag(mut b: Bench, from: geom.Point, to: geom.Point) needs { Desk, ui.WindowHost } {
+    b.pointer(EV_MOVE, from)
+    b.pointer(EV_DOWN, from)
+    for i in 1..=4 { b.pointer(EV_MOVE, from.add(to.sub(from).scaled(i.to_f32() / 4.0))) }
+}
+
+test "window: edit text on the page, then use shortcuts" {
+    provide { std.sys.Host, pdfium.sys.Pdfium, pdfium.sys.CHeap, ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("pdfeditor")?
+        defer dir.close_quiet()
+        let b = Bench.open(dir.path())?
+        defer b.r.close()
+        assert b.s.window.w == 1320.0 && b.s.window.h == 880.0
+        b.shot("open")
+
+        b.click(b.item("Hello World"))
+        assert b.s.editor.is_some()
+        b.type_text(" again")
+        b.shot("editing")
+        assert b.s.editor is .Some(e) && e.text.text == "Hello World again"
+        b.post(EV_KEY, 0, KEY_BACKSPACE, 0)
+        b.post(EV_KEY, 0, KEY_HOME, 0)
+        b.type_text("¡")
+        // Cmd+Z while typing takes back typing, not the last change of the document.
+        b.post(EV_KEY, HOLD_CMD, 122, 0)
+        assert b.s.editor is .Some(e) && e.text.text == "Hello World agai"
+        b.post(EV_KEY, 0, KEY_ENTER, 0)
+        assert texts(b.s) == "Hello World agai | Second line"
+
+        // Not typing any more.
+        b.post(EV_KEY, HOLD_CMD, 122, 0)
+        assert texts(b.s) == "Hello World | Second line"
+        b.post(EV_KEY, 0, KEY_PAGE_DOWN, 0)
+        assert b.s.page == 1
+        b.post(EV_KEY, 0, KEY_HOME, 0)
+        assert b.s.page == 0
+        b.s.close_document()
+    }
+}
+
+test "window: drag text, and a guide out of a ruler" {
+    provide { std.sys.Host, pdfium.sys.Pdfium, pdfium.sys.CHeap, ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("pdfeditor")?
+        defer dir.close_quiet()
+        let b = Bench.open(dir.path())?
+        defer b.r.close()
+        let view = b.s.viewer_rect()
+        let corner = geom.pt(view.left, view.top)
+        let end = corner.add(geom.pt(330.0, 400.0))
+        b.drag(corner.add(geom.pt(8.0, 300.0)), end)
+        assert b.s.gesture is .Guide(d) && !d.outside
+        b.pointer(EV_UP, end)
+        assert b.s.guides.list.len() == 1 && b.s.guides.list[0].orientation == .Vertical
+
+        let from = b.item("Second line")
+        let to = from.add(geom.pt(121.0, 90.0))
+        b.drag(from, to)
+        b.shot("dragging")
+        assert b.s.gesture is .Text(_)
+        b.pointer(EV_UP, to)
+        assert status_text(b.s) == "Text moved"
+        b.s.close_document()
+    }
+}
+
+test "window: find with the keyboard" {
+    provide { std.sys.Host, pdfium.sys.Pdfium, pdfium.sys.CHeap, ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("pdfeditor")?
+        defer dir.close_quiet()
+        let b = Bench.open(dir.path())?
+        defer b.r.close()
+        b.post(EV_KEY, HOLD_CMD, 102, 0)
+        b.settle()
+        b.type_text("page")
+        assert b.s.find.query == "page"
+        b.post(EV_KEY, 0, KEY_ENTER, 0)
+        b.settle()
+        assert b.s.page == 1 && b.s.find.results.len() == 1
+        b.shot("find")
+        b.post(EV_KEY, 0, KEY_ESCAPE, 0)
+        b.settle()
+        assert !b.s.find.open
+        b.s.close_document()
+    }
+}
+
+test "window: menus, number fields and the side panel" {
+    provide { std.sys.Host, pdfium.sys.Pdfium, pdfium.sys.CHeap, ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("pdfeditor")?
+        defer dir.close_quiet()
+        let b = Bench.open(dir.path())?
+        defer b.r.close()
+
+        // The zoom menu opens under its button; choosing an entry closes it.
+        b.click(geom.pt(1000.0, 23.0))
+        b.settle()
+        assert b.s.popup is .Some(p) && p.kind == .Zoom
+        b.shot("zoom-menu")
+        let .Some(p) = b.s.popup else { assert false; return }
+        // Third entry: Fit page.
+        b.click(geom.pt(p.from.left + 60.0, p.from.bottom + 4.0 + 6.0 + 2.5 * 26.0))
+        b.settle()
+        assert b.s.popup is .None && b.s.zoom.mode == .FitPage
+        // Clicking beside an open menu only closes it.
+        b.click(geom.pt(1000.0, 23.0))
+        b.settle()
+        b.click(b.item("Hello World"))
+        b.settle()
+        assert b.s.popup is .None && b.s.editor is .None
+
+        // Page number: type it, and shortcuts for pages stay out of the way.
+        b.click(geom.pt(812.0, 23.0))
+        b.settle()
+        assert b.s.in_field
+        b.post(EV_KEY, 0, KEY_BACKSPACE, 0)
+        b.type_text("3")
+        assert b.s.page == 2
+
+        // The Guides tab.
+        b.click(geom.pt(1218.0, 67.0))
+        b.settle()
+        assert b.s.side_tab == .Guides && !b.s.in_field
+        b.shot("guides-tab")
+        b.click(geom.pt(1155.0, 67.0))
+        b.settle()
+        assert b.s.side_tab == .PageText
+        b.s.close_document()
+    }
+}
+
+// Set PDF_EDITOR_SAMPLE to a PDF to try the editor on that instead of the sample. The first text
+// on page 1 gets characters its font may lack; the result is saved and opened again.
+test "window: edit, save and reopen a document" {
+    provide { std.sys.Host, pdfium.sys.Pdfium, pdfium.sys.CHeap, ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("pdfeditor")?
+        defer dir.close_quiet()
+        let b = Bench.open(dir.path())?
+        defer b.r.close()
+        if std.sys.Env.var("PDF_EDITOR_SAMPLE") is .Some(sample) {
+            send_msg(mut b.r, mut b.s, .File(.OpenPath(sample)))
+            b.settle()
+        }
+        let n = b.s.items.len()
+        assert n > 0
+        let first = b.s.items[0].text.clone()
+        b.click(b.item(first))
+        b.type_text(" Żółć 2026")
+        b.shot("real-editing")
+        b.post(EV_KEY, 0, KEY_ENTER, 0)
+        b.settle()
+        assert b.s.items.len() == n && b.s.items[0].text == "$first Żółć 2026"
+        b.shot("real-edited")
+        send_msg(mut b.r, mut b.s, .File(.SaveTo { path: "${dir.path()}/out.pdf", next: .Nothing }))
+        send_msg(mut b.r, mut b.s, .File(.OpenPath("${dir.path()}/out.pdf")))
+        b.settle()
+        assert b.s.items.len() == n && b.s.items[0].text == "$first Żółć 2026"
+        b.s.close_document()
+    }
+}

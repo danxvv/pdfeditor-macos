@@ -1,0 +1,296 @@
+namespace app
+
+/// The page with everything on it: outlines, matches, the text being dragged, the open
+/// editor, guides and rulers. Input goes to `pointer.blood`, or to the open editor.
+pub fn draw_viewer(s: State, mut v: ui.View<Msg>) {
+    let .Some(f) = s.frame() else {
+        draw_welcome(mut v)
+        return
+    }
+    let editor = s.layout_editor(mut v, f)
+    v.stack("view", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(color(BG)), clip_children: true }) }) { mut v =>
+        let below = f.page.translated(geom.pt(0.0, 2.0))
+        fill(mut v, below.grown(8.0), color(BLACK, 0.07), 4.0)
+        fill(mut v, below.grown(4.0), color(BLACK, 0.14), 4.0)
+        fill(mut v, below.grown(1.5), color(BLACK, 0.27), 4.0)
+        fill(mut v, f.page, color(WHITE))
+        if s.image is .Some(shown) && shown.page == s.page {
+            place(mut v, "page", f.page, { mut v => v.image("image", ui.Size { w: f.page.width(), h: f.page.height() }, shown.image) })
+        }
+        v.stack("text", ui.Box { w: .Fill, h: .Fill }) { mut v => paint_text_objects(s, mut v, f) }
+        if editor is .Some(b) && s.editor is .Some(e) {
+            v.stack("editor", ui.Box { w: .Fill, h: .Fill }) { mut v => paint_editor(mut v, e, b) }
+        }
+        v.stack("guides", ui.Box { w: .Fill, h: .Fill }) { mut v => paint_guides(s, mut v, f) }
+        if s.guides.show_rulers {
+            v.stack("rulers", ui.Box { w: .Fill, h: .Fill }) { mut v => paint_rulers(s, mut v, f) }
+        }
+        v.stack("top", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            paint_scroll_bars(s, mut v, f)
+            paint_tag(s, mut v, f)
+        }
+    }
+    let selecting = s.gesture is .Selecting
+    v.on_input({ move e =>
+        let at = geom.pt(e.x, e.y)
+        // The open editor first: its keys, and the pointer on its box.
+        if editor is .Some(b) {
+            let on_text = !(e.kind is .Down { .. }) || (b.rect.contains(at) && f.content.contains(at))
+            if on_text && text_input(e, b.layout, b.origin, selecting) is .Some(m) { return .Send(.Edit(m)) }
+        }
+        match e.kind {
+            .Down { button: b, .. } => {
+                if b == .Middle { return .Pass }
+                .Send(.Pointer(.Down { at, right: b == .Right, mods: e.mods }))
+            }
+            .Move => .Send(.Pointer(.Move { at, mods: e.mods }))
+            .Up => .Send(.Pointer(.Up))
+            .Cancel => .Send(.Pointer(.Cancel))
+            .Leave => .Send(.Pointer(.Leave))
+            .Wheel { dx, dy, .. } => .Send(.Pointer(.Wheel { at, dx, dy, mods: e.mods }))
+            .Mods => .Send(.Pointer(.Mods(e.mods)))
+            _ => .Pass
+        }
+    })
+}
+
+/// Shown when no document is open.
+priv fn draw_welcome(mut v: ui.View<Msg>) {
+    v.col("view", ui.Box { w: .Fill, h: .Fill, gap: 10.0, align: .Center, justify: .Center }) { mut v =>
+        say(mut v, "name", "PDF Editor", 30.0, TEXT, true)
+        say(mut v, "about", "Read, edit and save the text of any PDF", 15.0, MUTED)
+        v.spacer("space", .Fixed(1.0), .Fixed(8.0))
+        button(mut v, "open", "folder", "Open PDF…", Look { tone: .Accent, height: 40.0, min_width: 150.0 }, .File(.Open))
+        say(mut v, "drop", "or drag & drop a PDF file here", 12.5, MUTED)
+    }
+}
+
+priv fn paint_text_objects(s: State, mut v: ui.View<Msg>, f: Frame) {
+    let editing: Option<u64> = if s.editor is .Some(e) { e.existing_index() } else { .None }
+    let hovered: Option<u64> = if s.hovered_spot() is .Item(i) { .Some(i) } else { .None }
+    for i in 0..s.items.len() {
+        let r = f.around(s.bounds[i])
+        let index = s.items[i].index
+        if editing is .Some(open) && open == index { continue }
+        if s.show_boxes { outline(mut v, r, if s.items[i].visible { color(ACCENT, 0.6) } else { color(INVISIBLE, 0.7) }) }
+        if hovered is .Some(h) && h == i {
+            fill(mut v, r, color(ACCENT, 0.18), 2.0)
+            outline(mut v, r, color(ACCENT, 0.8), 1.0, 2.0)
+        }
+        for n in 0..s.find.results.len() {
+            if s.find.results[n].page == s.page && s.find.results[n].index == index {
+                outline(mut v, r.grown(1.0), color(FIND_HIT), if s.find.current is .Some(c) && c == n { 2.5 } else { 1.5 }, 2.0)
+            }
+        }
+    }
+    if s.gesture is .Text(d) {
+        let r = f.around(d.start.translated(d.delta))
+        fill(mut v, r, color(SUCCESS, 0.15), 2.0)
+        outline(mut v, r, color(SUCCESS), 2.0, 2.0)
+    }
+}
+
+// ---------------------------------------------------------------- open editor
+
+/// The open editor's box on the page.
+pub struct EditorBox {
+    pub rect: geom.Rect
+    /// Top-left corner of the text.
+    pub origin: geom.Point
+    pub layout: TextLayout
+    /// The original text's place, painted over while editing.
+    cover: Option<geom.Rect>
+}
+
+priv const EDITOR_PAD: f32 = 6.0
+
+priv fn State.layout_editor(s: State, mut v: ui.View<Msg>, f: Frame) -> Option<EditorBox> {
+    let .Some(e) = s.editor else { return .None }
+    let size = std.num.clamp(e.size * f.zoom, 7.0, 200.0)
+    let cover: Option<geom.Rect> = match e.target {
+        .Existing(item) => .Some(f.around(item_bounds(s.to_display, item)))
+        .New(_) => .None
+    }
+    let anchor = match e.target {
+        .Existing(item) => {
+            let r = f.around(item_bounds(s.to_display, item))
+            geom.pt(r.left, r.top)
+        }
+        .New(at) => f.to_view(s.to_display.apply(at))
+    }
+    let room = std.f32.max(f.page.right - anchor.x + 40.0, 140.0)
+    let layout = layout_text(mut v, e.text, font(size), size * 1.32, room - 2.0 * EDITOR_PAD)
+    let (least_w, least_h): (f32, f32) = if cover is .Some(r) { (r.width(), r.height()) } else { (0.0, 0.0) }
+    let composing = if e.text.composing.is_empty() { 0.0 } else { v.measure_text(e.text.composing, font(size)) }
+    let width = std.f32.min(std.f32.max(std.f32.max(layout.width() + composing + 24.0, least_w + 24.0), 140.0), room)
+    let height = std.f32.max(layout.height(), least_h) + 2.0 * EDITOR_PAD
+    let corner = anchor.sub(geom.pt(EDITOR_PAD, EDITOR_PAD))
+    .Some(EditorBox { rect: geom.rect(corner.x, corner.y, corner.x + width, corner.y + height), origin: anchor, layout, cover })
+}
+
+priv fn paint_editor(mut v: ui.View<Msg>, e: Editor, b: EditorBox) {
+    if b.cover is .Some(r) { fill(mut v, r.grown(1.0), color(WHITE)) }
+    fill(mut v, b.rect, color(EDIT_BG), 3.0)
+    outline(mut v, b.rect, color(ACCENT), 2.0, 3.0)
+    // Keep light text readable on the light background.
+    let light = e.color[0].to_u32() + e.color[1].to_u32() + e.color[2].to_u32() > 600
+    paint_text_box(mut v, e.text, b.layout, b.origin, if light { color(BLACK) } else { text_color(e.color) }, "Type…")
+}
+
+// ---------------------------------------------------------- guides and rulers
+
+/// A thin line across the page area, or from `from` to `to` along it.
+priv fn hairline(mut v: ui.View<Msg>, o: guides.Orientation, at: f32, from: f32, to: f32, c: ui.Color, width: f32 = 1.0) {
+    let a = at.floor()
+    fill(mut v, match o {
+        .Horizontal => geom.rect(from, a, to, a + width)
+        .Vertical => geom.rect(a, from, a + width, to)
+    }, c)
+}
+
+priv fn paint_guides(s: State, mut v: ui.View<Msg>, f: Frame) {
+    let area = f.content
+    let lines: Vec<guides.SnapLine> = match s.gesture {
+        .Text(d) => d.lines.clone()
+        .Guide(d) => d.lines.clone()
+        _ => []
+    }
+    // Where new text would go, when it snaps.
+    let marker: Option<geom.Point> = .None
+    if s.tool == .AddText && s.hovered_spot() == .Page && s.pointer is .Some(p) {
+        let (spot, found) = s.new_text_spot(f, p)
+        if !found.is_empty() { marker = .Some(f.to_view(spot)) }
+        lines = found
+    }
+    if s.guides.show {
+        let moving: Option<u64> = if s.gesture is .Guide(d) { d.existing } else { .None }
+        let hovered = s.hovered_spot()
+        for i in 0..s.guides.list.len() {
+            if moving is .Some(m) && m == i { continue }
+            let g = s.guides.list[i]
+            let active = hovered == .Guide(i)
+            for l in lines {
+                if l.kind == .Guide(i) { active = true }
+            }
+            let (from, to) = span_of(area, g.orientation)
+            hairline(mut v, g.orientation, f.line_at(g.orientation, g.pos), from, to, color(if active { GUIDE_ACTIVE } else { GUIDE }), if active { 1.5 } else { 1.0 })
+        }
+    }
+    for l in lines {
+        if l.kind is .Guide(_) { continue }
+        let other: guides.Orientation = if l.orientation == .Horizontal { .Vertical } else { .Horizontal }
+        hairline(mut v, l.orientation, f.line_at(l.orientation, l.pos), f.line_at(other, l.span.from) - 6.0, f.line_at(other, l.span.to) + 6.0, color(SMART))
+    }
+    if s.gesture is .Guide(d) && !d.outside {
+        let (from, to) = span_of(area, d.orientation)
+        hairline(mut v, d.orientation, f.line_at(d.orientation, d.pos), from, to, color(GUIDE_ACTIVE), 1.5)
+    }
+    if marker is .Some(m) {
+        hairline(mut v, .Horizontal, m.y, m.x - 7.0, m.x + 7.0, color(SMART), 1.5)
+        hairline(mut v, .Vertical, m.x, m.y - 7.0, m.y + 7.0, color(SMART), 1.5)
+    }
+}
+
+/// From where to where a line of orientation `o` crosses `area`.
+priv fn span_of(area: geom.Rect, o: guides.Orientation) -> (f32, f32) {
+    match o {
+        .Horizontal => (area.left, area.right)
+        .Vertical => (area.top, area.bottom)
+    }
+}
+
+/// The rulers, marking the pointer, the dragged text's extent and the dragged guide.
+priv fn paint_rulers(s: State, mut v: ui.View<Msg>, f: Frame) {
+    // The top ruler shows x positions (vertical lines), the left ruler y positions.
+    paint_ruler(s, mut v, f, .Vertical)
+    paint_ruler(s, mut v, f, .Horizontal)
+    let z = guides.RULER_SIZE
+    fill(mut v, geom.rect(0.0, 0.0, z, z), color(if s.hovered_spot() == .Corner { RULER_PAGE } else { RULER_BG }))
+    write_centered(mut v, s.guides.unit.suffix(), geom.pt(z / 2.0, z / 2.0), font(9.0), color(RULER_TEXT))
+    fill(mut v, geom.rect(0.0, z - 1.0, z, z), color(RULER_EDGE))
+    fill(mut v, geom.rect(z - 1.0, 0.0, z, z), color(RULER_EDGE))
+}
+
+/// The ruler that measures positions of lines of orientation `o`.
+priv fn paint_ruler(s: State, mut v: ui.View<Msg>, f: Frame, o: guides.Orientation) {
+    let z = guides.RULER_SIZE
+    let top = o == .Vertical
+    let (lo, hi) = if top { (f.content.left, f.content.right) } else { (f.content.top, f.content.bottom) }
+    let origin = f.line_at(o, 0.0)
+    let page = if top { (f.page.left, f.page.right) } else { (f.page.top, f.page.bottom) }
+    strip(mut v, top, lo, hi, z, color(RULER_BG))
+    strip(mut v, top, std.f32.max(page.0, lo), std.f32.min(page.1, hi), z, color(RULER_PAGE))
+    if s.gesture is .Text(d) {
+        let r = d.start.translated(d.delta).rect
+        let (a, b) = if top { (r.left, r.right) } else { (r.top, r.bottom) }
+        strip(mut v, top, std.f32.max(f.line_at(o, a), lo), std.f32.min(f.line_at(o, b), hi), z, color(ACCENT, 0.35))
+    }
+    for t in guides.ticks(lo, hi, origin, f.zoom, s.guides.unit) {
+        if t.at < lo || t.at > hi { continue }
+        let depth = match t.size { .Major => z, .Half => z * 0.4, .Minor => z * 0.22 }
+        strip(mut v, top, t.at.floor(), t.at.floor() + 1.0, depth, color(RULER_TICK))
+        if top {
+            write(mut v, t.label, t.at + 3.0, 1.0, font(9.0), color(RULER_TEXT))
+        } else if t.at + 12.0 <= hi {
+            write(mut v, t.label, 1.0, t.at + 1.0, font(8.0), color(RULER_TEXT))
+        }
+    }
+    if s.gesture is .Guide(d) && d.orientation == o && !d.outside {
+        let at = f.line_at(o, d.pos)
+        strip(mut v, top, at - 1.0, at + 1.0, z, color(GUIDE))
+    }
+    if s.pointer is .Some(p) && f.content.contains(p) {
+        let at = across(p, o).floor()
+        strip(mut v, top, at, at + 1.0, z, color(ACCENT))
+    }
+    strip(mut v, top, lo, hi, 1.0, color(RULER_EDGE))
+}
+
+/// Part of the top (or left) ruler, from `a` to `b` along it, `depth` deep from the page side.
+priv fn strip(mut v: ui.View<Msg>, top: bool, a: f32, b: f32, depth: f32, c: ui.Color) {
+    let z = guides.RULER_SIZE
+    fill(mut v, if top { geom.rect(a, z - depth, b, z) } else { geom.rect(z - depth, a, z, b) }, c)
+}
+
+/// How much of the page is on screen.
+priv fn paint_scroll_bars(s: State, mut v: ui.View<Msg>, f: Frame) {
+    let c = f.content
+    let at = clamp_scroll(s.scroll, f.max_scroll)
+    if f.max_scroll.y > 1.0 {
+        let part = c.height() / (c.height() + f.max_scroll.y)
+        let y = c.top + at.y * part
+        fill(mut v, geom.rect(c.right - 9.0, y + 2.0, c.right - 3.0, y + c.height() * part - 2.0), color(MUTED, 0.55), 3.0)
+    }
+    if f.max_scroll.x > 1.0 {
+        let part = c.width() / (c.width() + f.max_scroll.x)
+        let x = c.left + at.x * part
+        fill(mut v, geom.rect(x + 2.0, c.bottom - 9.0, x + c.width() * part - 2.0, c.bottom - 3.0), color(MUTED, 0.55), 3.0)
+    }
+}
+
+/// The position of what's being dragged, next to the pointer.
+priv fn paint_tag(s: State, mut v: ui.View<Msg>, f: Frame) {
+    let .Some(p) = s.pointer else { return }
+    let u = s.guides.unit
+    let text = match s.gesture {
+        .Text(d) => {
+            let r = d.start.translated(d.delta).rect
+            "X ${u.value(r.left)}  Y ${u.value(r.top)} ${u.suffix()}"
+        }
+        .Guide(d) => {
+            if !d.outside {
+                "${d.orientation.axis()} ${u.format(d.pos)}"
+            } else if d.existing.is_some() {
+                "Release to remove the guide"
+            } else {
+                "Drag onto the page"
+            }
+        }
+        _ => { return }
+    }
+    let width = v.measure_text(text, font(11.5)) + 14.0
+    let x = std.f32.min(p.x + 16.0, f.size.x - width - 4.0)
+    let y = std.f32.min(p.y + 18.0, f.size.y - 26.0)
+    fill(mut v, geom.rect(x, y, x + width, y + 21.0), color(0x111216, 0.92), 4.0)
+    write(mut v, text, x + 7.0, y + 3.0, font(11.5), color(TEXT))
+}

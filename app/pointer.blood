@@ -1,0 +1,300 @@
+namespace app
+
+// The pointer on the page view. Positions are relative to the view's top-left corner.
+//
+// What a press starts is a `Gesture`, which follows the pointer until the button is up.
+
+@derive(Copy, Eq, Show)
+pub enum PointerMsg {
+    Down { at: geom.Point, right: bool, mods: ui.Mods }
+    Move { at: geom.Point, mods: ui.Mods }
+    Up
+    /// The pointer left the view.
+    Leave
+    /// The system took the pointer away.
+    Cancel
+    Wheel { at: geom.Point, dx: f32, dy: f32, mods: ui.Mods }
+    Mods { mods: ui.Mods }
+}
+
+pub enum Gesture {
+    None
+    /// Pressed on empty page area.
+    Background { from: geom.Point }
+    /// Pressed on item number `at` (in `State.items`); becomes `Text` when the pointer moves.
+    Press { at: u64, from: geom.Point }
+    /// Dragging text to a new position.
+    Text { drag: TextDrag }
+    /// Dragging a guide, out of a ruler or an existing one.
+    Guide { drag: GuideDrag }
+    /// Selecting text in the open editor.
+    Selecting
+}
+
+/// Geometry is in display points.
+pub struct TextDrag {
+    /// Object index on the page.
+    pub index: u64
+    /// The object's bounds when the drag started.
+    pub start: guides.Bounds
+    /// Where it was pressed.
+    from: geom.Point
+    /// Movement after the Shift axis lock and snapping; this is what gets applied.
+    pub delta: geom.Point = geom.Point {}
+    pub lines: Vec<guides.SnapLine> = []
+}
+
+pub struct GuideDrag {
+    pub orientation: guides.Orientation
+    pub existing: Option<u64> = .None
+    /// In display points.
+    pub pos: f32 = 0.0
+    /// The pointer is outside the page area: releasing cancels or removes the guide.
+    pub outside: bool = true
+    pub lines: Vec<guides.SnapLine> = []
+}
+
+/// How far the pointer must move for a press to become a drag, in points.
+priv const DRAG_START: f32 = 3.0
+/// How close to a guide counts as on it, in points.
+priv const GUIDE_REACH: f32 = 3.0
+
+pub fn State.on_pointer(mut s: State, m: PointerMsg) needs { Desk } {
+    let .Some(f) = s.frame() else { return }
+    match m {
+        .Down { at, right, mods } => {
+            s.pointer = .Some(at)
+            s.mods = mods
+            s.press(f, at, right)
+        }
+        .Move { at, mods } => {
+            s.pointer = .Some(at)
+            s.mods = mods
+            s.follow(f)
+        }
+        .Mods(mods) => {
+            s.mods = mods
+            s.follow(f)
+        }
+        .Up => s.release(f)
+        .Leave => { s.pointer = .None }
+        .Cancel => { s.gesture = .None }
+        .Wheel { at, dx, dy, mods } => {
+            s.pointer = .Some(at)
+            s.mods = mods
+            if mods.cmd { s.zoom_at_pointer(std.f32.exp(-dy / 200.0)) } else { s.scroll_by(dx, dy) }
+        }
+    }
+}
+
+// -------------------------------------------------------------- what is where
+
+@derive(Copy, Eq, Show)
+pub enum Spot {
+    /// Where the rulers meet.
+    Corner
+    /// The ruler a guide of this orientation is dragged from.
+    Ruler { gives: guides.Orientation }
+    Guide { index: u64 }
+    /// Text object number `at` in `State.items`.
+    Item { at: u64 }
+    Page
+    Outside
+}
+
+/// What's at `p`. Guides are on top of text.
+pub fn State.spot_at(s: State, f: Frame, p: geom.Point) -> Spot {
+    if s.guides.show_rulers && (p.x < f.content.left || p.y < f.content.top) && p.x >= 0.0 && p.y >= 0.0 {
+        if p.x < f.content.left && p.y < f.content.top { return .Corner }
+        // The top ruler measures x, and dragging out of it makes a horizontal guide.
+        return .Ruler(if p.y < f.content.top { .Horizontal } else { .Vertical })
+    }
+    if !f.content.contains(p) { return .Outside }
+    let found: Spot = if f.page.contains(p) { .Page } else { .Outside }
+    if s.tool == .Select {
+        let editing: Option<u64> = if s.editor is .Some(e) { e.existing_index() } else { .None }
+        for i in 0..s.bounds.len() {
+            let open = editing is .Some(index) && index == s.items[i].index
+            if !open && f.around(s.bounds[i]).contains(p) { found = .Item(i) }
+        }
+    }
+    if s.guides.show && !s.guides.lock {
+        for i in 0..s.guides.list.len() {
+            let g = s.guides.list[i]
+            if (across(p, g.orientation) - f.line_at(g.orientation, g.pos)).abs() <= GUIDE_REACH { found = .Guide(i) }
+        }
+    }
+    found
+}
+
+/// What the pointer is over, when no drag is going on.
+pub fn State.hovered_spot(s: State) -> Spot {
+    let .Some(f) = s.frame() else { return .Outside }
+    let .Some(p) = s.pointer else { return .Outside }
+    if s.gesture is .None && s.popup.is_none() { s.spot_at(f, p) } else { .Outside }
+}
+
+/// Pointer position in display points, while it's over the page area.
+pub fn State.pointer_on_page(s: State) -> Option<geom.Point> {
+    let .Some(f) = s.frame() else { return .None }
+    let .Some(p) = s.pointer else { return .None }
+    if f.content.contains(p) { .Some(f.to_display(p)) } else { .None }
+}
+
+// -------------------------------------------------------------------- gestures
+
+priv fn State.press(mut s: State, f: Frame, at: geom.Point, right: bool) needs { Desk } {
+    let spot = s.spot_at(f, at)
+    let view = s.viewer_rect()
+    let from = geom.rect(view.left + at.x, view.top + at.y, view.left + at.x, view.top + at.y)
+    if right {
+        match spot {
+            .Guide(index) => { s.popup = .Some(Popup { kind: .OneGuide(index), from }) }
+            .Ruler(_) => { s.popup = .Some(Popup { kind: .Units, from }) }
+            .Corner => { s.popup = .Some(Popup { kind: .Units, from }) }
+            _ => {}
+        }
+        return
+    }
+    match spot {
+        .Corner => { s.popup = .Some(Popup { kind: .Units, from }) }
+        .Ruler(gives) => {
+            s.guides.show = true
+            s.gesture = .Guide(GuideDrag { orientation: gives })
+        }
+        .Guide(index) => {
+            let g = s.guides.list[index]
+            s.gesture = .Guide(GuideDrag { orientation: g.orientation, existing: .Some(index), pos: g.pos, outside: false })
+        }
+        .Item(i) => { s.gesture = .Press { at: i, from: at } }
+        .Page => { s.gesture = .Background(at) }
+        .Outside => {
+            let _ = s.commit_editor()
+        }
+    }
+}
+
+/// Move what's being dragged to the pointer.
+priv fn State.follow(mut s: State, f: Frame) needs { Desk } {
+    let .Some(p) = s.pointer else { return }
+    match s.gesture {
+        .Press { at, from } => {
+            let moved = p.sub(from)
+            if moved.x.abs() <= DRAG_START && moved.y.abs() <= DRAG_START { return }
+            if s.editor.is_some() {
+                // Finish the current edit first; object indices may change.
+                s.gesture = .None
+                let _ = s.commit_editor()
+                return
+            }
+            s.gesture = .Text(s.moved(f, TextDrag { index: s.items[at].index, start: s.bounds[at], from: f.to_display(from) }, p))
+        }
+        .Text(drag) => { s.gesture = .Text(s.moved(f, drag, p)) }
+        .Guide(drag) => { s.gesture = .Guide(s.moved_guide(f, drag, p)) }
+        _ => {}
+    }
+}
+
+/// Text dragged to the pointer: kept on one axis (Shift) and snapped.
+priv fn State.moved(s: State, f: Frame, drag: TextDrag, p: geom.Point) -> TextDrag {
+    let d = drag.clone()
+    let delta = f.to_display(p).sub(d.from)
+    let (free_x, free_y) = (true, true)
+    if s.mods.shift {
+        if delta.x.abs() >= delta.y.abs() {
+            delta.y = 0.0
+            free_y = false
+        } else {
+            delta.x = 0.0
+            free_x = false
+        }
+    }
+    d.lines = []
+    if s.is_snapping() {
+        delta = delta.add(s.snap_bounds(f, d.start.translated(delta), .Some(d.index), free_x, free_y, mut d.lines))
+    }
+    d.delta = delta
+    d
+}
+
+/// A guide dragged to the pointer: on ruler ticks (Shift), or snapped to the page and to text.
+priv fn State.moved_guide(s: State, f: Frame, drag: GuideDrag, p: geom.Point) -> GuideDrag {
+    let d = drag.clone()
+    let pos = across(f.to_display(p), d.orientation)
+    d.outside = !f.content.contains(p)
+    d.lines = []
+    if s.mods.shift {
+        let tick = guides.minor_tick_points(s.guides.unit, f.zoom)
+        pos = (pos / tick).round() * tick
+    } else if s.is_snapping() {
+        let targets = s.snap_targets(d.orientation, false, .None)
+        if guides.snap([pos], targets, guides.SNAP_DISTANCE / f.zoom) is .Some(hit) {
+            pos += hit.offset
+            let nothing = guides.Span { from: std.f32.INFINITY, to: -std.f32.INFINITY }
+            guides.snap_lines(d.orientation, hit.pos, targets, nothing, mut d.lines)
+        }
+    }
+    d.pos = pos
+    d
+}
+
+priv fn State.release(mut s: State, f: Frame) needs { Desk } {
+    let gesture = std.mem.replace(mut s.gesture, Gesture.None)
+    match gesture {
+        .Background(at) => {
+            if s.tool == .AddText && s.from_display is .Some(to_page) {
+                let (spot, _) = s.new_text_spot(f, at)
+                s.start_new(to_page.apply(spot))
+            } else {
+                let _ = s.commit_editor()
+            }
+        }
+        .Press { at, .. } => {
+            if at < s.items.len() { s.start_edit(at) }
+        }
+        .Text(drag) => {
+            if s.from_display is .Some(to_page) && drag.delta != geom.pt(0.0, 0.0) {
+                let by = to_page.apply_vec(drag.delta)
+                let move_it = document.MoveObject { page: s.page, index: drag.index, dx: by.x, dy: by.y }
+                let _ = s.apply(.Move(move_it), .Some("Text moved"))
+            }
+        }
+        .Guide(drag) => {
+            if drag.existing is .Some(index) {
+                if drag.outside { s.remove_guide(index) } else { s.guides.list[index].pos = drag.pos }
+            } else if !drag.outside {
+                s.guides.list.push(guides.Guide { orientation: drag.orientation, pos: drag.pos })
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Where new text goes for a click at `p`, in display points: snapped to guides, the page and
+/// other text. Also returns the feedback lines.
+pub fn State.new_text_spot(s: State, f: Frame, p: geom.Point) -> (geom.Point, Vec<guides.SnapLine>) {
+    let d = f.to_display(p)
+    let lines: Vec<guides.SnapLine> = []
+    if s.is_snapping() { d = d.add(s.snap_bounds(f, guides.Bounds.point(d), .None, true, true, mut lines)) }
+    (d, lines)
+}
+
+priv fn resize_cursor(o: guides.Orientation) -> ui.PointerCursor { if o == .Horizontal { .ResizeNS } else { .ResizeEW } }
+
+/// The pointer shape for what's under it.
+pub fn State.cursor(s: State) -> ui.PointerCursor {
+    if s.edge.is_some() || s.resizing { return .ResizeEW }
+    match s.gesture {
+        .Guide(d) => { return resize_cursor(d.orientation) }
+        .Text(_) => { return .Pointer }
+        .Selecting => { return .Text }
+        _ => {}
+    }
+    match s.hovered_spot() {
+        .Ruler(gives) => resize_cursor(gives)
+        .Guide(i) => resize_cursor(s.guides.list[i].orientation)
+        .Item(_) => .Text
+        .Page => if s.tool == .AddText { .Text } else { .Default }
+        _ => .Default
+    }
+}
