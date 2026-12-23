@@ -66,3 +66,8 @@ something else on the page would change. Undo brings it back.
 - Colors are picked from swatches or typed as hex. Number fields have − and + instead of dragging.
 - Toolbar help shows in the status bar. The window is at least 910 points wide.
 - New: undo while typing, pinch to zoom, and the protection described above.
+
+## License
+
+[MIT](LICENSE). PDFium, which `tools/fetch-pdfium.sh` downloads, has its own licenses; the built
+app includes them.
